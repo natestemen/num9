@@ -249,7 +249,8 @@ fn main() {
         let mut log = std::fs::read_to_string(&log_path).unwrap_or_default();
         writeln!(
             log,
-            "{round},{played},{elapsed:.3},{loss:.5},{avg:.2},{se:.2},{keep_avg:.2},{match_avg:.2}"
+            "{round},{played},{elapsed:.3},{loss:.5},{avg:.2},{se:.2},{keep_avg:.2},{match_avg:.2},{}",
+            searched.map_or(String::new(), |s| format!("{s:.2}"))
         )
         .unwrap();
         std::fs::write(&log_path, log).expect("write the log");
