@@ -287,11 +287,21 @@ impl Board {
         counts.0
     }
 
+    /// Calls `f` on every place above the ground where piece `value` could
+    /// rest once the rest of its level is built: fully supported, on at
+    /// least two pieces, on no occupied cell, but not necessarily touching a
+    /// piece on its level (pieces still to come can provide that).
+    pub fn for_each_spot_above_ground(&self, value: u8, f: impl FnMut(Move)) {
+        self.scan(value, &mut EmitSpots(f));
+    }
+
     /// Feed every row's legal columns, in `find_valid_moves` order, to `sink`.
-    fn scan(&self, value: u8, sink: &mut impl RowSink) {
+    fn scan<S: RowSink>(&self, value: u8, sink: &mut S) {
         if self.pieces.is_empty() {
-            let mv = Self::center_move();
-            sink.row(mv.layer, mv.i, mv.rot, 1u128 << mv.j, 0);
+            if S::TOUCHING {
+                let mv = Self::center_move();
+                sink.row(mv.layer, mv.i, mv.rot, 1u128 << mv.j, 0);
+            }
             return;
         }
         let mut cur64 = [0u64; HEIGHT];
@@ -299,7 +309,7 @@ impl Board {
         let mut below64 = [0u64; HEIGHT];
         let mut seam_h64 = [0u64; HEIGHT];
         let mut seam_v64 = [0u64; HEIGHT];
-        for layer in 0..DEPTH {
+        for layer in (if S::TOUCHING { 0 } else { 1 })..DEPTH {
             if layer > 0 && self.layer_is_empty(layer - 1) {
                 break;
             }
@@ -399,14 +409,14 @@ impl Board {
     }
 
     /// Feed the legal columns of each row of one layer to `sink` (see [`LayerMaps`]).
-    fn scan_layer<W: Word>(
+    fn scan_layer<W: Word, S: RowSink>(
         &self,
         value: u8,
         layer: usize,
         bb: BBox,
         base: usize,
         maps: LayerMaps<'_, W>,
-        sink: &mut impl RowSink,
+        sink: &mut S,
     ) {
         let LayerMaps {
             cur,
@@ -460,7 +470,7 @@ impl Board {
                     // With no tile on an occupied cell, the piece touches one
                     // exactly when some tile is adjacent to an occupied cell.
                     let (overlap, touch) = any_tile2(cur, adj, s, i);
-                    ok &= !overlap & touch;
+                    ok &= !overlap & if S::TOUCHING { touch } else { W::ONES };
                 }
                 if ok != W::ZERO {
                     sink.row(layer, i, rot, ok, base);
@@ -608,6 +618,9 @@ fn all_tiles<W: Word>(rows: &[W; HEIGHT], s: &Shape, i: usize) -> W {
 /// Receives move generation's results a row at a time: `cols` bit `k` means
 /// the piece fits at (`i`, `base + k`) on `layer` with rotation `rot`.
 trait RowSink {
+    /// Whether a piece must touch another on its level (and the ground is
+    /// scanned too): the full rules. Without, only spots above the ground.
+    const TOUCHING: bool = true;
     fn row<W: Word>(&mut self, layer: usize, i: usize, rot: usize, cols: W, base: usize);
 }
 
@@ -626,6 +639,18 @@ impl<F: FnMut(Move)> RowSink for EmitMoves<F> {
             ));
             cols = cols.clear_lowest();
         }
+    }
+}
+
+/// Hands each spot above the ground (no need to touch) to a callback.
+struct EmitSpots<F>(F);
+
+impl<F: FnMut(Move)> RowSink for EmitSpots<F> {
+    const TOUCHING: bool = false;
+
+    #[inline]
+    fn row<W: Word>(&mut self, layer: usize, i: usize, rot: usize, cols: W, base: usize) {
+        EmitMoves(&mut self.0).row(layer, i, rot, cols, base);
     }
 }
 
