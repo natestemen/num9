@@ -7,6 +7,7 @@
 
 use crate::board::{Board, Move};
 use crate::game::TILES;
+use crate::matching;
 use crate::piece::shape;
 use crate::rng::Rng;
 use crate::rollout::{self, MonteCarlo};
@@ -66,6 +67,13 @@ pub enum Strategy {
         endgame: u8,
         weight: f64,
     },
+    /// The move scoring most now plus `weight` × the points the tiles still
+    /// to come could earn after it (see [`crate::matching`]); ties broken by
+    /// most edges touching. The estimate is optimistic (it ignores the order
+    /// the tiles come in): 0.4 does best, and 0.3 to 0.6 nearly as well.
+    Matching {
+        weight: f64,
+    },
 }
 
 /// A strategy's deterministic output: pick uniformly among `moves[candidates[k]]`.
@@ -116,6 +124,7 @@ impl Strategy {
                 endgame: 4,
                 weight: 0.15,
             },
+            "matching" => Strategy::Matching { weight: 0.4 },
             _ => return None,
         })
     }
@@ -145,9 +154,10 @@ impl Strategy {
                     Strategy::LowToBase { endgame, .. } | Strategy::KeepSupport { endgame, .. },
                     "endgame",
                 ) => *endgame = int()?,
-                (Strategy::KeepSupport { weight, .. }, "weight") => {
-                    *weight = value.parse().map_err(|_| bad())?
-                }
+                (
+                    Strategy::KeepSupport { weight, .. } | Strategy::Matching { weight, .. },
+                    "weight",
+                ) => *weight = value.parse().map_err(|_| bad())?,
                 (Strategy::MonteCarlo(mc), "rollouts") => {
                     mc.rollouts = value.parse().map_err(|_| bad())?
                 }
@@ -187,6 +197,7 @@ impl Strategy {
                 keep_support(board, value, &moves, max_low, *weight)
             }
             Strategy::MonteCarlo(mc) => rollout::monte_carlo(board, value, &moves, mc),
+            Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
             Strategy::SolidBaseHighTop(w) => solid_base_high_top(board, value, &moves, w),
             Strategy::MaximizeLookahead => maximize_lookahead(board, value, &moves),
         };
@@ -271,6 +282,32 @@ fn keep_support(
         .filter(|(_, &s)| s == best)
         .map(|(&k, _)| k)
         .collect()
+}
+
+/// The moves with the most points now plus `weight` × the estimate of what
+/// the tiles still to come can earn after them, then most edges touching.
+fn by_matching(board: &Board, value: u8, moves: &[Move], weight: f64) -> Vec<usize> {
+    let mut left = matching::to_come(board);
+    left[value as usize] = left[value as usize].saturating_sub(1);
+    let mut b = board.clone();
+    let scores: Vec<(f64, u32)> = moves
+        .iter()
+        .map(|&mv| {
+            let edges = board.num_edges_touching(value, mv);
+            b.place(value, mv).expect("a legal move");
+            let worth = (value as usize * mv.layer) as f64 + weight * matching::estimate(&b, &left);
+            b.undo();
+            (worth, edges)
+        })
+        .collect();
+    let best = scores.iter().copied().fold((f64::MIN, 0), |a, s| {
+        if s.0 > a.0 || (s.0 == a.0 && s.1 > a.1) {
+            s
+        } else {
+            a
+        }
+    });
+    (0..moves.len()).filter(|&k| scores[k] == best).collect()
 }
 
 /// Score of one move under `choose_solid_base_high_top`. The arithmetic is

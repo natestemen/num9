@@ -9,6 +9,7 @@ pub mod board;
 pub mod exact;
 pub mod freeorder;
 pub mod game;
+pub mod matching;
 pub mod nrpa;
 pub mod piece;
 pub mod rng;
