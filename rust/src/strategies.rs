@@ -7,7 +7,7 @@
 
 use crate::board::{Board, Move};
 use crate::game::TILES;
-use crate::learn::{self, Net};
+use crate::learn::{self, Lookahead, Net};
 use crate::matching;
 use crate::piece::shape;
 use crate::rng::Rng;
@@ -76,9 +76,14 @@ pub enum Strategy {
         weight: f64,
     },
     /// The move worth most now plus what a network taught by self-play
-    /// predicts is still to come (see [`crate::learn`] and `bin/selfplay`).
-    /// From a spec: `learned:file=PATH` (by default runs/selfplay/best.txt).
-    Learned(Box<Net>),
+    /// predicts is still to come (see [`crate::learn`] and `bin/selfplay`),
+    /// looking one tile ahead if `look` says so. From a spec:
+    /// `learned:file=PATH,top=K,samples=S` (by default runs/selfplay/best.txt,
+    /// no lookahead).
+    Learned {
+        net: Box<Net>,
+        look: Lookahead,
+    },
 }
 
 /// A strategy's deterministic output: pick uniformly among `moves[candidates[k]]`.
@@ -143,14 +148,23 @@ impl Strategy {
     pub fn from_spec(spec: &str) -> Result<Strategy, String> {
         let (name, settings) = spec.split_once(':').unwrap_or((spec, ""));
         if name == "learned" {
-            let path = match settings.split_once('=') {
-                Some(("file", path)) => path,
-                None if settings.is_empty() => "runs/selfplay/best.txt",
-                _ => return Err(format!("learned takes file=PATH, not {settings:?}")),
-            };
+            let mut path = "runs/selfplay/best.txt";
+            let mut look = Lookahead { top: 0, samples: 0 };
+            for setting in settings.split(',').filter(|kv| !kv.is_empty()) {
+                let bad = || format!("learned takes file, top and samples, not {setting:?}");
+                match setting.split_once('=').ok_or_else(bad)? {
+                    ("file", p) => path = p,
+                    ("top", k) => look.top = k.parse().map_err(|_| bad())?,
+                    ("samples", k) => look.samples = k.parse().map_err(|_| bad())?,
+                    _ => return Err(bad()),
+                }
+            }
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
             let net = Net::from_text(&text).ok_or_else(|| format!("{path}: not a network"))?;
-            return Ok(Strategy::Learned(Box::new(net)));
+            return Ok(Strategy::Learned {
+                net: Box::new(net),
+                look,
+            });
         }
         let mut s =
             Strategy::from_name(name).ok_or_else(|| format!("unknown strategy {name:?}"))?;
@@ -213,8 +227,8 @@ impl Strategy {
             }
             Strategy::MonteCarlo(mc) => rollout::monte_carlo(board, value, &moves, mc),
             Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
-            Strategy::Learned(net) => {
-                let (mv, _) = learn::choose(net, board, value, 0.0, &mut Rng::new(0));
+            Strategy::Learned { net, look } => {
+                let (mv, _) = learn::choose(net, board, value, *look, 0.0, &mut Rng::new(0));
                 vec![moves.iter().position(|&m| m == mv).expect("a legal move")]
             }
             Strategy::SolidBaseHighTop(w) => solid_base_high_top(board, value, &moves, w),

@@ -246,48 +246,115 @@ fn normal(rng: &mut Rng) -> f32 {
     ((-2.0 * (u.max(1e-12)).ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
 }
 
-/// The move worth most by `net`: points now plus the predicted points still
-/// to come after it (none after the last tile). With probability `explore`,
-/// a random legal move instead. Returns the move and what the network saw
-/// after it.
-pub fn choose(
-    net: &Net,
-    board: &Board,
-    value: u8,
-    explore: f64,
-    rng: &mut Rng,
-) -> (Move, [f32; FEATURES]) {
-    let mut moves = board.find_valid_moves(value);
-    if shape(value, 0).rows == shape(value, 2).rows {
-        moves.retain(|m| m.rot < 2);
-    }
+/// Tiles still to come after `value` is placed on `board`.
+fn left_after(board: &Board, value: u8) -> [u8; 10] {
     let mut left = [2u8; 10];
     for p in board.pieces() {
         left[p.value as usize] -= 1;
     }
     left[value as usize] -= 1;
+    left
+}
+
+/// Every placement of `value` on `board` (each once, though half-turn
+/// symmetric pieces list it twice), with what the network sees after it and
+/// its worth: points now plus the predicted points still to come (none
+/// after the last tile).
+fn rated(
+    net: &Net,
+    board: &Board,
+    value: u8,
+    left: &[u8; 10],
+) -> Vec<(Move, [f32; FEATURES], f32)> {
+    let mut moves = board.find_valid_moves(value);
+    if shape(value, 0).rows == shape(value, 2).rows {
+        moves.retain(|m| m.rot < 2);
+    }
     let last = left.iter().all(|&c| c == 0);
     let mut b = board.clone();
-    let mut see = |mv: Move| {
-        b.place(value, mv).expect("a legal move");
-        let x = features(&b, &left);
-        b.undo();
-        x
-    };
+    moves
+        .into_iter()
+        .map(|mv| {
+            b.place(value, mv).expect("a legal move");
+            let x = features(&b, left);
+            b.undo();
+            let later = if last { 0.0 } else { SCALE * net.predict(&x) };
+            (mv, x, (value as usize * mv.layer) as f32 + later)
+        })
+        .collect()
+}
+
+/// How far to look before choosing a move: none (`top` 0), or one tile
+/// ahead for the `top` moves the network rates best, averaging over
+/// `samples` draws of the next tile (every value still to come, weighted by
+/// how many are left, when `samples` is 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lookahead {
+    pub top: usize,
+    pub samples: usize,
+}
+
+/// The move worth most by `net` (see [`rated`]), looking one tile ahead as
+/// `look` says. With probability `explore`, a random legal move instead.
+/// Returns the move and what the network saw after it.
+pub fn choose(
+    net: &Net,
+    board: &Board,
+    value: u8,
+    look: Lookahead,
+    explore: f64,
+    rng: &mut Rng,
+) -> (Move, [f32; FEATURES]) {
+    let left = left_after(board, value);
+    let mut options = rated(net, board, value, &left);
     if explore > 0.0 && (rng.next_u64() as f64 / u64::MAX as f64) < explore {
-        let mv = moves[rng.below(moves.len())];
-        return (mv, see(mv));
+        let k = rng.below(options.len());
+        let (mv, x, _) = options.swap_remove(k);
+        return (mv, x);
     }
-    let mut best: Option<(f32, Move, [f32; FEATURES])> = None;
-    for &mv in &moves {
-        let x = see(mv);
-        let later = if last { 0.0 } else { SCALE * net.predict(&x) };
+    options.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let to_come: Vec<u8> = (0..10u8)
+        .flat_map(|v| std::iter::repeat_n(v, left[v as usize] as usize))
+        .collect();
+    if look.top == 0 || options.len() == 1 || to_come.is_empty() {
+        let (mv, x, _) = options.swap_remove(0);
+        return (mv, x);
+    }
+    // The next tiles to average over (the same for every candidate, so they
+    // are compared on the same draws), with their weights.
+    let next: Vec<(u8, f32)> = if look.samples == 0 {
+        let n = to_come.len() as f32;
+        (0..10u8)
+            .filter(|&v| left[v as usize] > 0)
+            .map(|v| (v, left[v as usize] as f32 / n))
+            .collect()
+    } else {
+        (0..look.samples)
+            .map(|_| (*rng.choose(&to_come), 1.0 / look.samples as f32))
+            .collect()
+    };
+    options.truncate(look.top);
+    let mut b = board.clone();
+    let mut best: Option<(f32, usize)> = None;
+    for (k, &(mv, _, _)) in options.iter().enumerate() {
+        b.place(value, mv).expect("a legal move");
+        let later: f32 = next
+            .iter()
+            .map(|&(u, weight)| {
+                let mut after = left;
+                after[u as usize] -= 1;
+                let replies = rated(net, &b, u, &after);
+                weight * replies.iter().map(|r| r.2).fold(f32::MIN, f32::max)
+            })
+            .sum();
+        b.undo();
         let worth = (value as usize * mv.layer) as f32 + later;
-        if best.as_ref().is_none_or(|b| worth > b.0) {
-            best = Some((worth, mv, x));
+        if best.is_none_or(|(w, _)| worth > w) {
+            best = Some((worth, k));
         }
     }
-    let (_, mv, x) = best.expect("a legal move");
+    let (_, k) = best.expect("a candidate");
+    let (mv, x, _) = options.swap_remove(k);
     (mv, x)
 }
 
@@ -327,7 +394,8 @@ mod tests {
         let net = Net::new(&[FEATURES, 8, 1], &mut rng);
         let mut board = Board::new();
         for &v in &crate::game::shuffled_tiles(&mut rng) {
-            let (mv, x) = choose(&net, &board, v, 0.1, &mut rng);
+            let look = Lookahead { top: 3, samples: 2 };
+            let (mv, x) = choose(&net, &board, v, look, 0.1, &mut rng);
             assert!(board.is_valid_move(v, mv));
             assert!(x.iter().all(|f| f.is_finite()));
             board.place(v, mv).unwrap();
