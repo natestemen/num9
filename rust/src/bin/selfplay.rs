@@ -1,15 +1,24 @@
 //! Teach the `num9_core::learn` evaluator by playing against itself:
 //!
 //!     cargo run --release --bin selfplay -- [--hours 8] [--games 2000]
-//!         [--explore 0.05] [--out runs/selfplay] [--resume]
+//!         [--explore 0.05] [--top K --samples S] [--init FILE] [--rate R]
+//!         [--out runs/selfplay] [--resume]
 //!
-//! Starts from random weights (or, with --resume, from DIR/latest.txt) and
-//! repeats until the time is up: play a batch of games on every core, each
-//! tile going where the network rates it best (a random legal move with
-//! probability --explore); label every position it chose with the points
-//! actually scored after it; train the network on a buffer of recent
-//! positions. After each batch it plays 200 fixed deals without exploring
-//! and writes:
+//! Starts from random weights (or from --init, or with --resume from
+//! DIR/latest.txt) and repeats until the time is up: play a batch of games
+//! on every core, each tile going where the network rates it best (a random
+//! legal move with probability --explore); label every position it chose
+//! with the points actually scored after it; train the network on a buffer
+//! of recent positions.
+//!
+//! With --top K, moves are chosen by searching one tile ahead: the K moves
+//! the network rates best, each judged by the best reply to S draws of the
+//! next tile (see `num9_core::learn::Lookahead`). The network then learns
+//! what search-guided play scores, so the search's lookahead is distilled
+//! into it (expert iteration). The search player is measured every fifth
+//! batch, the plain network after every batch.
+//!
+//! After each batch it plays 200 fixed deals without exploring and writes:
 //!
 //! - DIR/log.csv: the learning curve, next to keep_support and matching
 //!   on the same deals;
@@ -23,7 +32,7 @@ use std::thread;
 use std::time::Instant;
 
 use num9_core::game::{play_tiles, shuffled_tiles};
-use num9_core::learn::{choose, Net, FEATURES, SCALE};
+use num9_core::learn::{choose, Lookahead, Net, FEATURES, SCALE};
 use num9_core::{Board, Rng, Strategy};
 
 const EVAL_DEALS: usize = 200;
@@ -33,7 +42,9 @@ const BATCH: usize = 128;
 const SIZES: [usize; 4] = [FEATURES, 64, 32, 1];
 
 fn usage() -> ! {
-    eprintln!("usage: selfplay [--hours H] [--games N] [--explore P] [--out DIR] [--resume]");
+    eprintln!(
+        "usage: selfplay [--hours H] [--games N] [--explore P] [--top K --samples S] [--init FILE] [--rate R] [--out DIR] [--resume]"
+    );
     std::process::exit(2)
 }
 
@@ -42,13 +53,14 @@ fn usage() -> ! {
 fn game(
     net: &Net,
     tiles: &[u8],
+    look: Lookahead,
     explore: f64,
     rng: &mut Rng,
 ) -> (Board, Vec<([f32; FEATURES], f32)>) {
     let mut board = Board::new();
     let mut seen = Vec::with_capacity(tiles.len());
     for (k, &v) in tiles.iter().enumerate() {
-        let (mv, x) = choose(net, &board, v, explore, rng);
+        let (mv, x) = choose(net, &board, v, look, explore, rng);
         board.place(v, mv).expect("a legal move");
         if k + 1 < tiles.len() {
             seen.push((x, board.score()));
@@ -115,6 +127,9 @@ fn main() {
     let (mut hours, mut games, mut explore) = (8.0f64, 2000usize, 0.05f64);
     let mut dir = String::from("runs/selfplay");
     let mut resume = false;
+    let mut look = Lookahead { top: 0, samples: 4 };
+    let mut init: Option<String> = None;
+    let mut rate_override: Option<f32> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| usage());
@@ -124,6 +139,10 @@ fn main() {
             "--explore" => explore = value().parse().unwrap_or_else(|_| usage()),
             "--out" => dir = value(),
             "--resume" => resume = true,
+            "--top" => look.top = value().parse().unwrap_or_else(|_| usage()),
+            "--samples" => look.samples = value().parse().unwrap_or_else(|_| usage()),
+            "--init" => init = Some(value()),
+            "--rate" => rate_override = Some(value().parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
     }
@@ -144,11 +163,17 @@ fn main() {
     } else {
         std::fs::write(
             &log_path,
-            "round,games,hours,loss,score,se,keep_support,matching\n",
+            "round,games,hours,loss,score,se,keep_support,matching,search\n",
         )
         .expect("write the log");
-        (Net::new(&SIZES, &mut Rng::new(1)), 0usize, 0usize)
+        let net = match &init {
+            Some(path) => Net::from_text(&std::fs::read_to_string(path).expect("read --init"))
+                .expect("weights"),
+            None => Net::new(&SIZES, &mut Rng::new(1)),
+        };
+        (net, 0usize, 0usize)
     };
+    let plain = Lookahead { top: 0, samples: 0 };
 
     // The fixed deals it is measured on, and the strategies to compare with.
     let deals: Vec<Vec<u8>> = (0..EVAL_DEALS)
@@ -172,6 +197,7 @@ fn main() {
     let mut buffer: VecDeque<([f32; FEATURES], f32)> = VecDeque::with_capacity(BUFFER);
     let mut rng = Rng::new(0x5e1f ^ round as u64);
     let mut curve: Vec<(usize, usize, f64)> = Vec::new();
+    let mut search_curve: Vec<(usize, f64)> = Vec::new();
     let mut best = f64::MIN;
     while start.elapsed().as_secs_f64() < hours * 3600.0 {
         round += 1;
@@ -180,7 +206,7 @@ fn main() {
         let results = parallel(games, |k| {
             let mut r = Rng::new((round as u64) << 32 | k as u64);
             let tiles = shuffled_tiles(&mut r);
-            game(&snapshot, &tiles, explore, &mut r).1
+            game(&snapshot, &tiles, look, explore, &mut r).1
         });
         played += games;
         let mut fresh = 0;
@@ -194,7 +220,7 @@ fn main() {
             }
         }
         // Learn: about two passes over the new positions, drawn from the buffer.
-        let rate = if round <= 100 { 1e-3 } else { 3e-4 };
+        let rate = rate_override.unwrap_or(if round <= 100 { 1e-3 } else { 3e-4 });
         let mut loss = 0.0;
         let steps = (2 * fresh / BATCH).max(1);
         for _ in 0..steps {
@@ -206,9 +232,18 @@ fn main() {
         loss /= steps as f32;
         // Measure.
         let boards = parallel(EVAL_DEALS, |k| {
-            game(&net, &deals[k], 0.0, &mut Rng::new(k as u64)).0
+            game(&net, &deals[k], plain, 0.0, &mut Rng::new(k as u64)).0
         });
         let (avg, se) = score(&boards);
+        let searched = (look.top > 0 && round % 5 == 1).then(|| {
+            let bs = parallel(EVAL_DEALS, |k| {
+                game(&net, &deals[k], look, 0.0, &mut Rng::new(k as u64)).0
+            });
+            score(&bs).0
+        });
+        if let Some(s) = searched {
+            search_curve.push((round, s));
+        }
         let elapsed = start.elapsed().as_secs_f64() / 3600.0;
         curve.push((round, played, avg));
         let mut log = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -224,11 +259,20 @@ fn main() {
             std::fs::write(format!("{dir}/best.txt"), net.to_text()).expect("write weights");
         }
         println!(
-            "round {round:4} ({played} games, {elapsed:.2} h): loss {loss:.4}, scores {avg:.2} ± {se:.2} (keep_support {keep_avg:.2}, matching {match_avg:.2})"
+            "round {round:4} ({played} games, {elapsed:.2} h): loss {loss:.4}, scores {avg:.2} ± {se:.2}{} (keep_support {keep_avg:.2}, matching {match_avg:.2})",
+            searched.map_or(String::new(), |s| format!(", with lookahead {s:.2}"))
         );
         std::fs::write(
             format!("{dir}/report.md"),
-            report(&curve, &boards, keep_avg, match_avg, &keep_habits, explore),
+            report(
+                &curve,
+                &search_curve,
+                &boards,
+                keep_avg,
+                match_avg,
+                &keep_habits,
+                explore,
+            ),
         )
         .expect("write the report");
     }
@@ -236,6 +280,7 @@ fn main() {
 
 fn report(
     curve: &[(usize, usize, f64)],
+    search_curve: &[(usize, f64)],
     boards: &[Board],
     keep_avg: f64,
     match_avg: f64,
@@ -248,12 +293,27 @@ fn report(
         "Average score on {EVAL_DEALS} fixed deals, playing without exploring (it explores {:.0}% of moves while learning). On the same deals keep_support scores {keep_avg:.2} and matching {match_avg:.2}.\n",
         explore * 100.0
     );
-    let _ = writeln!(out, "| round | games played | score |\n| --- | --- | --- |");
+    if !search_curve.is_empty() {
+        let _ = writeln!(
+            out,
+            "Moves were chosen by looking one tile ahead; \"with lookahead\" is that search player, measured every fifth round.\n"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "| round | games played | score | with lookahead |\n| --- | --- | --- | --- |"
+    );
     // About twenty rows, evenly spread, and the last.
     let every = curve.len().div_ceil(20).max(1);
     for (k, (round, games, avg)) in curve.iter().enumerate() {
         if k % every == 0 || k + 1 == curve.len() {
-            let _ = writeln!(out, "| {round} | {games} | {avg:.2} |");
+            // The search player's latest measurement up to this round.
+            let s = search_curve
+                .iter()
+                .rev()
+                .find(|(r, _)| r <= round)
+                .map_or(String::from("–"), |(_, s)| format!("{s:.2}"));
+            let _ = writeln!(out, "| {round} | {games} | {avg:.2} | {s} |");
         }
     }
     let (level, ground, top) = habits(boards);
