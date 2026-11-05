@@ -23,7 +23,7 @@
 //! open to any tile) did worse in `arena` at every fraction tried, so only
 //! room that exists now counts.
 
-use crate::board::{Board, DEPTH, HEIGHT};
+use crate::board::{Board, Move, DEPTH, HEIGHT};
 use crate::piece::shape;
 
 /// Tiles still to come after `board`'s: counts of each value.
@@ -69,10 +69,26 @@ pub fn estimate(board: &Board, left: &[u8; 10]) -> f64 {
     points as f64
 }
 
+/// For each move of `value`, its points now plus `weight` × the estimate of
+/// what the tiles still to come can earn after it.
+pub fn worths(board: &Board, value: u8, moves: &[Move], weight: f64) -> Vec<f64> {
+    let mut left = to_come(board);
+    left[value as usize] = left[value as usize].saturating_sub(1);
+    let mut b = board.clone();
+    moves
+        .iter()
+        .map(|&mv| {
+            b.place(value, mv).expect("a legal move");
+            let worth = (value as usize * mv.layer) as f64 + weight * estimate(&b, &left);
+            b.undo();
+            worth
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::Move;
 
     #[test]
     fn nothing_left_is_worth_nothing() {

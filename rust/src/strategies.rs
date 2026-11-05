@@ -132,9 +132,9 @@ impl Strategy {
     /// A strategy by name with optional settings after a colon, e.g.
     /// `monte_carlo:rollouts=128,policy=keep_support` or
     /// `keep_support:weight=0.2`. Settings: `max_low`, `endgame` (low_to_base,
-    /// keep_support), `weight` (keep_support), `rollouts`, `per_layer`,
-    /// `halving` (1 or 0), `policy` (monte_carlo; the policy is a plain
-    /// strategy name).
+    /// keep_support), `weight` (keep_support, matching), `rollouts`,
+    /// `per_layer`, `halving` (1 or 0), `policy` (monte_carlo; the policy is
+    /// a plain strategy name).
     pub fn from_spec(spec: &str) -> Result<Strategy, String> {
         let (name, settings) = spec.split_once(':').unwrap_or((spec, ""));
         let mut s =
@@ -287,18 +287,10 @@ fn keep_support(
 /// The moves with the most points now plus `weight` × the estimate of what
 /// the tiles still to come can earn after them, then most edges touching.
 fn by_matching(board: &Board, value: u8, moves: &[Move], weight: f64) -> Vec<usize> {
-    let mut left = matching::to_come(board);
-    left[value as usize] = left[value as usize].saturating_sub(1);
-    let mut b = board.clone();
-    let scores: Vec<(f64, u32)> = moves
-        .iter()
-        .map(|&mv| {
-            let edges = board.num_edges_touching(value, mv);
-            b.place(value, mv).expect("a legal move");
-            let worth = (value as usize * mv.layer) as f64 + weight * matching::estimate(&b, &left);
-            b.undo();
-            (worth, edges)
-        })
+    let scores: Vec<(f64, u32)> = matching::worths(board, value, moves, weight)
+        .into_iter()
+        .zip(moves)
+        .map(|(w, &mv)| (w, board.num_edges_touching(value, mv)))
         .collect();
     let best = scores.iter().copied().fold((f64::MIN, 0), |a, s| {
         if s.0 > a.0 || (s.0 == a.0 && s.1 > a.1) {
@@ -479,6 +471,10 @@ mod tests {
         };
         assert_eq!((mc.rollouts, mc.per_layer), (16, 2));
         assert_eq!(*mc.policy, Strategy::from_name("keep_support").unwrap());
+        assert_eq!(
+            Strategy::from_spec("matching:weight=0.5"),
+            Ok(Strategy::Matching { weight: 0.5 })
+        );
         assert_eq!(
             Strategy::from_spec("keep_support:weight=0.5,max_low=3").unwrap(),
             Strategy::KeepSupport {
