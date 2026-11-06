@@ -5,7 +5,8 @@
 //!         [--out runs/selfplay] [--resume]
 //!
 //! Starts from random weights (or from --init, or with --resume from
-//! DIR/latest.txt) and repeats until the time is up: play a batch of games
+//! DIR/latest.txt; a network from --init that sees only the summary is
+//! widened to see the picture too, its new inputs weighted zero) and repeats until the time is up: play a batch of games
 //! on every core, each tile going where the network rates it best (a random
 //! legal move with probability --explore); label every position it chose
 //! with the points actually scored after it; train the network on a buffer
@@ -32,14 +33,15 @@ use std::thread;
 use std::time::Instant;
 
 use num9_core::game::{play_tiles, shuffled_tiles};
-use num9_core::learn::{choose, Lookahead, Net, FEATURES, SCALE};
+use num9_core::learn::{choose, Lookahead, Net, Seen, FEATURES, PICTURE, SCALE};
 use num9_core::{Board, Rng, Strategy};
 
 const EVAL_DEALS: usize = 200;
 const EVAL_SEED: u64 = 900_000;
-const BUFFER: usize = 400_000;
+const BUFFER: usize = 200_000;
 const BATCH: usize = 128;
-const SIZES: [usize; 4] = [FEATURES, 64, 32, 1];
+/// A new network sees the summary and the picture (see `num9_core::learn`).
+const SIZES: [usize; 4] = [FEATURES + PICTURE, 64, 32, 1];
 
 fn usage() -> ! {
     eprintln!(
@@ -56,7 +58,7 @@ fn game(
     look: Lookahead,
     explore: f64,
     rng: &mut Rng,
-) -> (Board, Vec<([f32; FEATURES], f32)>) {
+) -> (Board, Vec<(Seen, f32)>) {
     let mut board = Board::new();
     let mut seen = Vec::with_capacity(tiles.len());
     for (k, &v) in tiles.iter().enumerate() {
@@ -167,8 +169,15 @@ fn main() {
         )
         .expect("write the log");
         let net = match &init {
-            Some(path) => Net::from_text(&std::fs::read_to_string(path).expect("read --init"))
-                .expect("weights"),
+            Some(path) => {
+                let net = Net::from_text(&std::fs::read_to_string(path).expect("read --init"))
+                    .expect("weights");
+                if net.inputs() < SIZES[0] {
+                    net.widened(SIZES[0])
+                } else {
+                    net
+                }
+            }
             None => Net::new(&SIZES, &mut Rng::new(1)),
         };
         (net, 0usize, 0usize)
@@ -194,7 +203,7 @@ fn main() {
     println!("on {EVAL_DEALS} fixed deals: keep_support {keep_avg:.2}, matching {match_avg:.2}");
 
     let start = Instant::now();
-    let mut buffer: VecDeque<([f32; FEATURES], f32)> = VecDeque::with_capacity(BUFFER);
+    let mut buffer: VecDeque<(Seen, f32)> = VecDeque::with_capacity(BUFFER);
     let mut rng = Rng::new(0x5e1f ^ round as u64);
     let mut curve: Vec<(usize, usize, f64)> = Vec::new();
     let mut search_curve: Vec<(usize, f64)> = Vec::new();
@@ -225,7 +234,16 @@ fn main() {
         let steps = (2 * fresh / BATCH).max(1);
         for _ in 0..steps {
             let picks: Vec<usize> = (0..BATCH).map(|_| rng.below(buffer.len())).collect();
-            let xs: Vec<&[f32]> = picks.iter().map(|&i| &buffer[i].0[..]).collect();
+            // Each shown turned a random number of quarter turns: the same
+            // position, as far as the score goes.
+            let turned: Vec<Seen> = picks
+                .iter()
+                .map(|&i| buffer[i].0.turned(rng.below(4)))
+                .collect();
+            let xs: Vec<(&[f32], &[u16])> = turned
+                .iter()
+                .map(|x| (&x.summary[..], &x.picture[..]))
+                .collect();
             let ys: Vec<f32> = picks.iter().map(|&i| buffer[i].1).collect();
             loss += net.train(&xs, &ys, rate);
         }
