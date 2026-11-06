@@ -3,10 +3,13 @@
 //! What it is shown about a position is deliberately raw: the tiles still to
 //! come; how many tiles and cells each level holds; for each level and value
 //! still to come, how many spots that tile could rest on there; and how much
-//! room each level offers. No strategy is built in (no edges touching, no
-//! stranded support, no "low tiles on the ground"): a small neural network
-//! learns from the games it plays how many points the tiles still to come
-//! will earn, and play is choosing the move worth most now plus that.
+//! room each level offers. Networks with more inputs also see a picture of
+//! the stack: for each of the lowest levels, which cells are filled and
+//! which some tile still to come could rest on, in a window around the
+//! ground. No strategy is built in (no edges touching, no stranded support,
+//! no "low tiles on the ground"): a small neural network learns from the
+//! games it plays how many points the tiles still to come will earn, and
+//! play is choosing the move worth most now plus that.
 
 use crate::board::{Board, Move, DEPTH, HEIGHT};
 use crate::piece::shape;
@@ -21,9 +24,50 @@ const LEVELS: usize = 6;
 pub const FEATURES: usize = 10 + 2 * LEVELS + 11 * (LEVELS - 1) + 1;
 /// Points are learned divided by this, to keep the numbers near 1.
 pub const SCALE: f32 = 50.0;
+/// Side of the picture's window, in cells, centred on the ground.
+const WINDOW: usize = 20;
+/// Levels pictured: filled cells on levels 0 to 4, room on levels 1 to 5.
+const PICTURED: usize = 5;
+/// Picture inputs: a filled and a room channel per pictured level.
+pub const PICTURE: usize = 2 * PICTURED * WINDOW * WINDOW;
+/// The value of a set picture cell. A few hundred are set at once, and Adam
+/// moves every weight by about the same step, so at 1 the picture would
+/// swamp what the summary has taught a widened network within a few steps.
+const PIXEL: f32 = 1.0 / 16.0;
+
+/// What the network sees of a position: the summary numbers, and which
+/// cells of the picture are set (indices into the picture's channels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub summary: [f32; FEATURES],
+    pub picture: Vec<u16>,
+}
+
+impl Seen {
+    /// The same position with the board turned `quarters` quarter turns
+    /// (which changes nothing about it: only the picture turns).
+    pub fn turned(&self, quarters: usize) -> Seen {
+        let picture = self
+            .picture
+            .iter()
+            .map(|&k| {
+                let k = k as usize;
+                let (ch, mut r, mut c) = (k / (WINDOW * WINDOW), k / WINDOW % WINDOW, k % WINDOW);
+                for _ in 0..quarters % 4 {
+                    (r, c) = (c, WINDOW - 1 - r);
+                }
+                ((ch * WINDOW + r) * WINDOW + c) as u16
+            })
+            .collect();
+        Seen {
+            summary: self.summary,
+            picture,
+        }
+    }
+}
 
 /// What the network sees of `board` with the tiles `left` still to come.
-pub fn features(board: &Board, left: &[u8; 10]) -> [f32; FEATURES] {
+pub fn features(board: &Board, left: &[u8; 10]) -> Seen {
     let mut x = [0.0f32; FEATURES];
     for v in 0..10 {
         x[v] = left[v] as f32 / 2.0;
@@ -60,7 +104,39 @@ pub fn features(board: &Board, left: &[u8; 10]) -> [f32; FEATURES] {
         x[base + 11 * (l - 1) + 10] = cells as f32 / 40.0;
     }
     x[FEATURES - 1] = board.pieces().len() as f32 / 20.0;
-    x
+
+    // The picture: a window centred on the ground's bounding box.
+    let mut picture = Vec::new();
+    if let Some((a, b, c, d)) = board.layer_bbox(0) {
+        let top = ((a + b) / 2) as isize - (WINDOW / 2) as isize;
+        let left_col = ((c + d) / 2) as isize - (WINDOW / 2) as isize;
+        let mut set = |ch: usize, i: usize, j: usize| {
+            let (r, c) = (i as isize - top, j as isize - left_col);
+            if (0..WINDOW as isize).contains(&r) && (0..WINDOW as isize).contains(&c) {
+                picture.push(((ch * WINDOW + r as usize) * WINDOW + c as usize) as u16);
+            }
+        };
+        for p in board.pieces().iter().filter(|p| p.mv.layer < PICTURED) {
+            for (r, c) in shape(p.value, p.mv.rot).cells() {
+                set(p.mv.layer, p.mv.i + r, p.mv.j + c);
+            }
+        }
+        let rows = top.max(0) as usize..((top + WINDOW as isize).max(0) as usize).min(HEIGHT);
+        for l in 1..=PICTURED.min(DEPTH - 1) {
+            for i in rows.clone() {
+                let mut bits = room[l][i];
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    set(PICTURED + l - 1, i, j);
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+    Seen {
+        summary: x,
+        picture,
+    }
 }
 
 /// One fully connected layer: `out` = W `input` + b.
@@ -107,16 +183,26 @@ impl Net {
         }
     }
 
-    /// Each layer's outputs (after ReLU, except the last), input first.
-    fn activations(&self, x: &[f32]) -> Vec<Vec<f32>> {
-        let mut acts = vec![x.to_vec()];
+    /// Each layer's outputs (after ReLU, except the last), input first. The
+    /// input is `dense` followed by inputs that are `PIXEL` at the indices
+    /// `on` (counted after `dense`) and 0 elsewhere; a network with no inputs
+    /// past `dense` ignores `on`.
+    fn activations(&self, dense: &[f32], on: &[u16]) -> Vec<Vec<f32>> {
+        let mut acts = vec![dense.to_vec()];
         for (k, l) in self.layers.iter().enumerate() {
             let input = acts.last().unwrap();
             let last = k + 1 == self.layers.len();
+            let sparse = k == 0 && l.inputs > dense.len();
             let out = (0..l.outputs)
                 .map(|o| {
                     let row = &l.w[o * l.inputs..(o + 1) * l.inputs];
-                    let z = l.b[o] + row.iter().zip(input).map(|(w, x)| w * x).sum::<f32>();
+                    let mut z = l.b[o] + row.iter().zip(input).map(|(w, x)| w * x).sum::<f32>();
+                    if sparse {
+                        z += PIXEL
+                            * on.iter()
+                                .map(|&a| row[dense.len() + a as usize])
+                                .sum::<f32>();
+                    }
                     if last {
                         z
                     } else {
@@ -129,18 +215,24 @@ impl Net {
         acts
     }
 
-    /// The prediction for input `x`.
-    pub fn predict(&self, x: &[f32]) -> f32 {
-        self.activations(x).last().unwrap()[0]
+    /// The prediction for the input `dense` and `on` (see `activations`).
+    pub fn predict(&self, dense: &[f32], on: &[u16]) -> f32 {
+        self.activations(dense, on).last().unwrap()[0]
     }
 
-    /// One Adam step on the mean squared error over a batch; returns it.
-    pub fn train(&mut self, xs: &[&[f32]], ys: &[f32], rate: f32) -> f32 {
+    /// The prediction for what the network sees of a position.
+    pub fn value(&self, seen: &Seen) -> f32 {
+        self.predict(&seen.summary, &seen.picture)
+    }
+
+    /// One Adam step on the mean squared error over a batch of inputs
+    /// (`dense`, `on`; see `activations`) and targets; returns the error.
+    pub fn train(&mut self, xs: &[(&[f32], &[u16])], ys: &[f32], rate: f32) -> f32 {
         let n = self.m.len();
         let mut grad = vec![0.0f32; n];
         let mut loss = 0.0;
-        for (x, &y) in xs.iter().zip(ys) {
-            let acts = self.activations(x);
+        for (&(dense, on), &y) in xs.iter().zip(ys) {
+            let acts = self.activations(dense, on);
             let err = acts.last().unwrap()[0] - y;
             loss += err * err;
             // Back-propagate: delta is d(loss)/d(layer output before ReLU).
@@ -150,16 +242,26 @@ impl Net {
                 let l = &self.layers[k];
                 offset -= l.w.len() + l.b.len();
                 let input = &acts[k];
-                let mut back = vec![0.0f32; l.inputs];
+                let mut back = vec![0.0f32; if k > 0 { l.inputs } else { 0 }];
+                let sparse = k == 0 && l.inputs > dense.len();
                 for o in 0..l.outputs {
                     let d = delta[o];
                     if d == 0.0 {
                         continue;
                     }
                     let row = o * l.inputs;
-                    for i in 0..l.inputs {
+                    for i in 0..input.len() {
                         grad[offset + row + i] += d * input[i];
-                        back[i] += d * l.w[row + i];
+                    }
+                    if k > 0 {
+                        for i in 0..l.inputs {
+                            back[i] += d * l.w[row + i];
+                        }
+                    }
+                    if sparse {
+                        for &a in on {
+                            grad[offset + row + dense.len() + a as usize] += d * PIXEL;
+                        }
                     }
                     grad[offset + l.w.len() + o] += d;
                 }
@@ -191,6 +293,38 @@ impl Net {
             }
         }
         loss / batch
+    }
+
+    /// The same network with `inputs` inputs in all, the new ones weighted
+    /// zero: it predicts exactly as before, and training can start using
+    /// the new inputs from there.
+    pub fn widened(&self, inputs: usize) -> Net {
+        let first = &self.layers[0];
+        assert!(inputs >= first.inputs, "can't narrow a network");
+        let mut w = vec![0.0; inputs * first.outputs];
+        for o in 0..first.outputs {
+            w[o * inputs..o * inputs + first.inputs]
+                .copy_from_slice(&first.w[o * first.inputs..(o + 1) * first.inputs]);
+        }
+        let mut layers = self.layers.clone();
+        layers[0] = Layer {
+            inputs,
+            outputs: first.outputs,
+            w,
+            b: first.b.clone(),
+        };
+        let n = layers.iter().map(|l| l.w.len() + l.b.len()).sum();
+        Net {
+            layers,
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+            steps: 0,
+        }
+    }
+
+    /// The number of inputs.
+    pub fn inputs(&self) -> usize {
+        self.layers[0].inputs
     }
 
     /// The weights as text: layer sizes on the first line, then every
@@ -260,12 +394,7 @@ fn left_after(board: &Board, value: u8) -> [u8; 10] {
 /// symmetric pieces list it twice), with what the network sees after it and
 /// its worth: points now plus the predicted points still to come (none
 /// after the last tile).
-fn rated(
-    net: &Net,
-    board: &Board,
-    value: u8,
-    left: &[u8; 10],
-) -> Vec<(Move, [f32; FEATURES], f32)> {
+fn rated(net: &Net, board: &Board, value: u8, left: &[u8; 10]) -> Vec<(Move, Seen, f32)> {
     let mut moves = board.find_valid_moves(value);
     if shape(value, 0).rows == shape(value, 2).rows {
         moves.retain(|m| m.rot < 2);
@@ -278,7 +407,7 @@ fn rated(
             b.place(value, mv).expect("a legal move");
             let x = features(&b, left);
             b.undo();
-            let later = if last { 0.0 } else { SCALE * net.predict(&x) };
+            let later = if last { 0.0 } else { SCALE * net.value(&x) };
             (mv, x, (value as usize * mv.layer) as f32 + later)
         })
         .collect()
@@ -304,7 +433,7 @@ pub fn choose(
     look: Lookahead,
     explore: f64,
     rng: &mut Rng,
-) -> (Move, [f32; FEATURES]) {
+) -> (Move, Seen) {
     let left = left_after(board, value);
     let mut options = rated(net, board, value, &left);
     if explore > 0.0 && (rng.next_u64() as f64 / u64::MAX as f64) < explore {
@@ -378,26 +507,45 @@ mod tests {
             .collect();
         let mut loss = f32::MAX;
         for _ in 0..2000 {
-            let xs: Vec<&[f32]> = data.iter().map(|(x, _)| &x[..]).collect();
+            let xs: Vec<(&[f32], &[u16])> = data.iter().map(|(x, _)| (&x[..], &[][..])).collect();
             let ys: Vec<f32> = data.iter().map(|(_, y)| *y).collect();
             loss = net.train(&xs, &ys, 0.01);
         }
         assert!(loss < 0.01, "{loss}");
         // Saving and loading keeps the predictions.
         let back = Net::from_text(&net.to_text()).unwrap();
-        assert_eq!(back.predict(&data[5].0), net.predict(&data[5].0));
+        assert_eq!(back.predict(&data[5].0, &[]), net.predict(&data[5].0, &[]));
+    }
+
+    #[test]
+    fn widening_keeps_the_predictions() {
+        let mut rng = Rng::new(3);
+        let net = Net::new(&[FEATURES, 8, 1], &mut rng);
+        let wide = net.widened(FEATURES + PICTURE);
+        let mut board = Board::new();
+        for &v in &crate::game::shuffled_tiles(&mut rng)[..8] {
+            let mv = board.find_valid_moves(v)[0];
+            board.place(v, mv).unwrap();
+        }
+        let seen = features(&board, &[1; 10]);
+        assert!(!seen.picture.is_empty());
+        assert_eq!(wide.value(&seen), net.value(&seen));
+        assert_eq!(wide.inputs(), FEATURES + PICTURE);
     }
 
     #[test]
     fn plays_legal_moves() {
         let mut rng = Rng::new(2);
-        let net = Net::new(&[FEATURES, 8, 1], &mut rng);
+        let net = Net::new(&[FEATURES + PICTURE, 8, 1], &mut rng);
         let mut board = Board::new();
         for &v in &crate::game::shuffled_tiles(&mut rng) {
             let look = Lookahead { top: 3, samples: 2 };
             let (mv, x) = choose(&net, &board, v, look, 0.1, &mut rng);
             assert!(board.is_valid_move(v, mv));
-            assert!(x.iter().all(|f| f.is_finite()));
+            assert!(x.summary.iter().all(|f| f.is_finite()));
+            assert!(x.picture.iter().all(|&k| (k as usize) < PICTURE));
+            // Four quarter turns bring the picture back.
+            assert_eq!(x.turned(1).turned(3), x);
             board.place(v, mv).unwrap();
         }
         assert_eq!(board.pieces().len(), 20);
