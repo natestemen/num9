@@ -1,12 +1,14 @@
 //! Teach the `num9_core::learn` evaluator by playing against itself:
 //!
 //!     cargo run --release --bin selfplay -- [--hours 8] [--games 2000]
-//!         [--explore 0.05] [--top K --samples S] [--init FILE] [--rate R]
+//!         [--explore 0.05] [--top K --samples S] [--init FILE] [--conv] [--rate R]
 //!         [--out runs/selfplay] [--resume]
 //!
 //! Starts from random weights (or from --init, or with --resume from
 //! DIR/latest.txt; a network from --init that sees only the summary is
-//! widened to see the picture too, its new inputs weighted zero) and repeats until the time is up: play a batch of games
+//! widened to see the picture too, its new inputs weighted zero; with
+//! --conv, it gets convolutional filters scanning the picture in front of
+//! it instead, also weighted zero to begin with: see `num9_core::conv`) and repeats until the time is up: play a batch of games
 //! on every core, each tile going where the network rates it best (a random
 //! legal move with probability --explore); label every position it chose
 //! with the points actually scored after it; train the network on a buffer
@@ -25,15 +27,16 @@
 //!   on the same deals;
 //! - DIR/report.md: the curve so far and the habits it has picked up (where
 //!   each value ends up, how tall its stacks are), next to keep_support's;
-//! - DIR/latest.txt and DIR/best.txt: the weights (see `Net::to_text`).
+//! - DIR/latest.txt and DIR/best.txt: the weights (see `Model::to_text`).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::thread;
 use std::time::Instant;
 
+use num9_core::conv::ConvNet;
 use num9_core::game::{play_tiles, shuffled_tiles};
-use num9_core::learn::{choose, Lookahead, Net, Seen, FEATURES, PICTURE, SCALE};
+use num9_core::learn::{choose, Lookahead, Model, Net, Seen, FEATURES, PICTURE, SCALE};
 use num9_core::{Board, Rng, Strategy};
 
 const EVAL_DEALS: usize = 200;
@@ -45,7 +48,7 @@ const SIZES: [usize; 4] = [FEATURES + PICTURE, 64, 32, 1];
 
 fn usage() -> ! {
     eprintln!(
-        "usage: selfplay [--hours H] [--games N] [--explore P] [--top K --samples S] [--init FILE] [--rate R] [--out DIR] [--resume]"
+        "usage: selfplay [--hours H] [--games N] [--explore P] [--top K --samples S] [--init FILE] [--conv] [--rate R] [--out DIR] [--resume]"
     );
     std::process::exit(2)
 }
@@ -53,7 +56,7 @@ fn usage() -> ! {
 /// One game: the final board and, for each position the network chose
 /// (all but the last), what it saw and the points scored after it.
 fn game(
-    net: &Net,
+    net: &Model,
     tiles: &[u8],
     look: Lookahead,
     explore: f64,
@@ -130,6 +133,7 @@ fn main() {
     let mut dir = String::from("runs/selfplay");
     let mut resume = false;
     let mut look = Lookahead { top: 0, samples: 4 };
+    let mut conv = false;
     let mut init: Option<String> = None;
     let mut rate_override: Option<f32> = None;
     let mut args = std::env::args().skip(1);
@@ -144,6 +148,7 @@ fn main() {
             "--top" => look.top = value().parse().unwrap_or_else(|_| usage()),
             "--samples" => look.samples = value().parse().unwrap_or_else(|_| usage()),
             "--init" => init = Some(value()),
+            "--conv" => conv = true,
             "--rate" => rate_override = Some(value().parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
@@ -152,7 +157,7 @@ fn main() {
     let log_path = format!("{dir}/log.csv");
     let (mut net, mut round, mut played) = if resume {
         let text = std::fs::read_to_string(format!("{dir}/latest.txt")).expect("read latest.txt");
-        let net = Net::from_text(&text).expect("weights");
+        let net = Model::from_text(&text).expect("weights");
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         let last = log.lines().last().unwrap_or("");
         let field = |k: usize| {
@@ -168,17 +173,27 @@ fn main() {
             "round,games,hours,loss,score,se,keep_support,matching,search\n",
         )
         .expect("write the log");
-        let net = match &init {
-            Some(path) => {
-                let net = Net::from_text(&std::fs::read_to_string(path).expect("read --init"))
-                    .expect("weights");
-                if net.inputs() < SIZES[0] {
-                    net.widened(SIZES[0])
-                } else {
-                    net
-                }
+        let start = init.as_ref().map(|path| {
+            Model::from_text(&std::fs::read_to_string(path).expect("read --init")).expect("weights")
+        });
+        let net = match (start, conv) {
+            // Filters in front of a network that sees only the summary.
+            (Some(Model::Net(n)), true) if n.inputs() == FEATURES => {
+                Model::Conv(ConvNet::from_summary_net(&n, 16, 16, &mut Rng::new(1)))
             }
-            None => Net::new(&SIZES, &mut Rng::new(1)),
+            (None, true) => Model::Conv(ConvNet::from_summary_net(
+                &Net::new(&[FEATURES, 64, 32, 1], &mut Rng::new(1)),
+                16,
+                16,
+                &mut Rng::new(1),
+            )),
+            (_, true) => panic!("--conv needs an --init network that sees only the summary"),
+            // A summary-only network widened to see the picture too.
+            (Some(Model::Net(n)), false) if n.inputs() < SIZES[0] => {
+                Model::Net(n.widened(SIZES[0]))
+            }
+            (Some(m), false) => m,
+            (None, false) => Model::Net(Net::new(&SIZES, &mut Rng::new(1))),
         };
         (net, 0usize, 0usize)
     };
@@ -240,10 +255,7 @@ fn main() {
                 .iter()
                 .map(|&i| buffer[i].0.turned(rng.below(4)))
                 .collect();
-            let xs: Vec<(&[f32], &[u16])> = turned
-                .iter()
-                .map(|x| (&x.summary[..], &x.picture[..]))
-                .collect();
+            let xs: Vec<&Seen> = turned.iter().collect();
             let ys: Vec<f32> = picks.iter().map(|&i| buffer[i].1).collect();
             loss += net.train(&xs, &ys, rate);
         }
