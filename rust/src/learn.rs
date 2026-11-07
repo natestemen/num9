@@ -459,6 +459,14 @@ impl Model {
         }
     }
 
+    /// A fast network to shortlist moves with before this one judges them.
+    pub fn screen(&self) -> Option<&Net> {
+        match self {
+            Model::Net(_) => None,
+            Model::Conv(c) => c.screen(),
+        }
+    }
+
     pub fn to_text(&self) -> String {
         match self {
             Model::Net(n) => n.to_text(),
@@ -497,17 +505,35 @@ fn rated(net: &Model, board: &Board, value: u8, left: &[u8; 10]) -> Vec<(Move, S
     }
     let last = left.iter().all(|&c| c == 0);
     let mut b = board.clone();
-    moves
+    // With a screen, it rates every move and only its shortlist is judged
+    // by the (slower) network itself.
+    let first = net.screen();
+    let mut out: Vec<(Move, Seen, f32)> = moves
         .into_iter()
         .map(|mv| {
             b.place(value, mv).expect("a legal move");
             let x = features(&b, left);
             b.undo();
-            let later = if last { 0.0 } else { SCALE * net.value(&x) };
+            let later = match (last, first) {
+                (true, _) => 0.0,
+                (false, Some(s)) => SCALE * s.value(&x),
+                (false, None) => SCALE * net.value(&x),
+            };
             (mv, x, (value as usize * mv.layer) as f32 + later)
         })
-        .collect()
+        .collect();
+    if first.is_some() && !last {
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out.truncate(SHORTLIST);
+        for (mv, x, worth) in out.iter_mut() {
+            *worth = (value as usize * mv.layer) as f32 + SCALE * net.value(x);
+        }
+    }
+    out
 }
+
+/// Moves a screen passes on to a slower network (see `rated`).
+const SHORTLIST: usize = 12;
 
 /// How far to look before choosing a move: none (`top` 0), or one tile
 /// ahead for the `top` moves the network rates best, averaging over

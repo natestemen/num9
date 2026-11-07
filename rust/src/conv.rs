@@ -32,6 +32,10 @@ pub struct ConvNet {
     b2: Vec<f32>,
     head: Net,
     adam: Adam,
+    /// A fast network that sees only the summary, frozen, for shortlisting
+    /// moves before the filters judge them: the one the filters were added
+    /// to, when made by [`ConvNet::from_summary_net`].
+    screen: Option<Net>,
 }
 
 /// Activations kept for back-propagation.
@@ -65,7 +69,13 @@ impl ConvNet {
             b2: vec![0.0; c2],
             head,
             adam: Adam::new(n),
+            screen: None,
         }
+    }
+
+    /// The fast network that shortlists moves for this one, if any.
+    pub fn screen(&self) -> Option<&Net> {
+        self.screen.as_ref()
     }
 
     /// Filters in front of `net` (a network that sees only the summary),
@@ -77,7 +87,9 @@ impl ConvNet {
             FEATURES,
             "a network that sees only the summary"
         );
-        ConvNet::new(c1, c2, net.widened(FEATURES + 2 * c2), rng)
+        let mut conv = ConvNet::new(c1, c2, net.widened(FEATURES + 2 * c2), rng);
+        conv.screen = Some(net.clone());
+        conv
     }
 
     fn forward(&self, seen: &Seen) -> Forward {
@@ -288,15 +300,20 @@ impl ConvNet {
         }
     }
 
-    /// The weights as text: a `conv c1 c2` line, the filters, then the head.
+    /// The weights as text: a `conv c1 c2` line, the filters, the head, and
+    /// then the screen after a `screen` line.
     pub fn to_text(&self) -> String {
         let line = |xs: &[f32], ys: &[f32]| {
             let mut s: String = xs.iter().chain(ys).map(|p| format!("{p} ")).collect();
             s.push('\n');
             s
         };
+        let screen = self
+            .screen
+            .as_ref()
+            .map_or(String::new(), |s| format!("screen\n{}", s.to_text()));
         format!(
-            "conv {} {}\n{}{}{}",
+            "conv {} {}\n{}{}{}{screen}",
             self.c1,
             self.c2,
             line(&self.k1, &self.b1),
@@ -319,8 +336,13 @@ impl ConvNet {
         };
         let l1 = nums(lines.next()?)?;
         let l2 = nums(lines.next()?)?;
-        let head = Net::from_text(lines.next()?)?;
-        let mut net = ConvNet::new(c1, c2, head, &mut Rng::new(0));
+        let rest = lines.next()?;
+        let (head, screen) = match rest.split_once("screen\n") {
+            Some((head, screen)) => (head, Some(Net::from_text(screen)?)),
+            None => (rest, None),
+        };
+        let mut net = ConvNet::new(c1, c2, Net::from_text(head)?, &mut Rng::new(0));
+        net.screen = screen;
         if l1.len() != net.k1.len() + c1 || l2.len() != net.k2.len() + c2 {
             return None;
         }
@@ -366,6 +388,7 @@ mod tests {
         let back = ConvNet::from_text(&conv.to_text()).unwrap();
         let seen = &positions(1, 2)[0];
         assert_eq!(back.value(seen), conv.value(seen));
+        assert_eq!(back.screen().map(|s| s.value(seen)), Some(net.value(seen)));
     }
 
     #[test]
