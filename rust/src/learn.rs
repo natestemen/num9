@@ -25,9 +25,9 @@ pub const FEATURES: usize = 10 + 2 * LEVELS + 11 * (LEVELS - 1) + 1;
 /// Points are learned divided by this, to keep the numbers near 1.
 pub const SCALE: f32 = 50.0;
 /// Side of the picture's window, in cells, centred on the ground.
-const WINDOW: usize = 20;
+pub(crate) const WINDOW: usize = 20;
 /// Levels pictured: filled cells on levels 0 to 4, room on levels 1 to 5.
-const PICTURED: usize = 5;
+pub(crate) const PICTURED: usize = 5;
 /// Picture inputs: a filled and a room channel per pictured level.
 pub const PICTURE: usize = 2 * PICTURED * WINDOW * WINDOW;
 /// The value of a set picture cell. A few hundred are set at once, and Adam
@@ -148,15 +148,53 @@ struct Layer {
     b: Vec<f32>,
 }
 
+/// Adam's state for `n` parameters: moment estimates and the step count.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Adam {
+    m: Vec<f32>,
+    v: Vec<f32>,
+    steps: u32,
+}
+
+impl Adam {
+    pub(crate) fn new(n: usize) -> Adam {
+        Adam {
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+            steps: 0,
+        }
+    }
+
+    /// One step on `params` (in the order `grad` lists them), the gradient
+    /// summed over a batch of `batch`.
+    pub(crate) fn step<'a>(
+        &mut self,
+        params: impl Iterator<Item = &'a mut f32>,
+        grad: &[f32],
+        batch: f32,
+        rate: f32,
+    ) {
+        self.steps += 1;
+        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+        let (c1, c2) = (
+            1.0 - b1.powi(self.steps as i32),
+            1.0 - b2.powi(self.steps as i32),
+        );
+        for (k, p) in params.enumerate() {
+            let g = grad[k] / batch;
+            self.m[k] = b1 * self.m[k] + (1.0 - b1) * g;
+            self.v[k] = b2 * self.v[k] + (1.0 - b2) * g * g;
+            *p -= rate * (self.m[k] / c1) / ((self.v[k] / c2).sqrt() + eps);
+        }
+    }
+}
+
 /// A small multilayer perceptron with ReLU hidden layers and one output,
 /// trained with Adam on squared error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Net {
     layers: Vec<Layer>,
-    /// Adam's moment estimates, one per parameter, and its step count.
-    m: Vec<f32>,
-    v: Vec<f32>,
-    steps: u32,
+    adam: Adam,
 }
 
 impl Net {
@@ -177,10 +215,13 @@ impl Net {
         let n = layers.iter().map(|l| l.w.len() + l.b.len()).sum();
         Net {
             layers,
-            m: vec![0.0; n],
-            v: vec![0.0; n],
-            steps: 0,
+            adam: Adam::new(n),
         }
+    }
+
+    /// The number of parameters.
+    pub(crate) fn params(&self) -> usize {
+        self.layers.iter().map(|l| l.w.len() + l.b.len()).sum()
     }
 
     /// Each layer's outputs (after ReLU, except the last), input first. The
@@ -225,74 +266,83 @@ impl Net {
         self.predict(&seen.summary, &seen.picture)
     }
 
+    /// The squared error of the prediction for (`dense`, `on`) against `y`;
+    /// adds its gradient to `grad` (one entry per parameter) and returns,
+    /// with `input_grad`, its gradient with respect to `dense` too.
+    pub(crate) fn backward(
+        &self,
+        dense: &[f32],
+        on: &[u16],
+        y: f32,
+        grad: &mut [f32],
+        input_grad: bool,
+    ) -> (f32, Vec<f32>) {
+        let n = grad.len();
+        let acts = self.activations(dense, on);
+        let err = acts.last().unwrap()[0] - y;
+        // Back-propagate: delta is d(loss)/d(layer output before ReLU).
+        let mut delta = vec![2.0 * err];
+        let mut offset = n;
+        for k in (0..self.layers.len()).rev() {
+            let l = &self.layers[k];
+            offset -= l.w.len() + l.b.len();
+            let input = &acts[k];
+            let want_back = k > 0 || input_grad;
+            let mut back = vec![0.0f32; if want_back { input.len() } else { 0 }];
+            let sparse = k == 0 && l.inputs > dense.len();
+            for o in 0..l.outputs {
+                let d = delta[o];
+                if d == 0.0 {
+                    continue;
+                }
+                let row = o * l.inputs;
+                for i in 0..input.len() {
+                    grad[offset + row + i] += d * input[i];
+                }
+                if want_back {
+                    for i in 0..input.len() {
+                        back[i] += d * l.w[row + i];
+                    }
+                }
+                if sparse {
+                    for &a in on {
+                        grad[offset + row + dense.len() + a as usize] += d * PIXEL;
+                    }
+                }
+                grad[offset + l.w.len() + o] += d;
+            }
+            if k > 0 {
+                for (b, a) in back.iter_mut().zip(input) {
+                    if *a <= 0.0 {
+                        *b = 0.0;
+                    }
+                }
+            }
+            delta = back;
+        }
+        (err * err, delta)
+    }
+
+    /// One Adam step with `grad` (from `backward`), summed over `batch` inputs.
+    pub(crate) fn apply(&mut self, grad: &[f32], batch: f32, rate: f32) {
+        let params = self
+            .layers
+            .iter_mut()
+            .flat_map(|l| l.w.iter_mut().chain(l.b.iter_mut()));
+        self.adam.step(params, grad, batch, rate);
+    }
+
     /// One Adam step on the mean squared error over a batch of inputs
     /// (`dense`, `on`; see `activations`) and targets; returns the error.
     pub fn train(&mut self, xs: &[(&[f32], &[u16])], ys: &[f32], rate: f32) -> f32 {
-        let n = self.m.len();
-        let mut grad = vec![0.0f32; n];
-        let mut loss = 0.0;
-        for (&(dense, on), &y) in xs.iter().zip(ys) {
-            let acts = self.activations(dense, on);
-            let err = acts.last().unwrap()[0] - y;
-            loss += err * err;
-            // Back-propagate: delta is d(loss)/d(layer output before ReLU).
-            let mut delta = vec![2.0 * err];
-            let mut offset = n;
-            for k in (0..self.layers.len()).rev() {
-                let l = &self.layers[k];
-                offset -= l.w.len() + l.b.len();
-                let input = &acts[k];
-                let mut back = vec![0.0f32; if k > 0 { l.inputs } else { 0 }];
-                let sparse = k == 0 && l.inputs > dense.len();
-                for o in 0..l.outputs {
-                    let d = delta[o];
-                    if d == 0.0 {
-                        continue;
-                    }
-                    let row = o * l.inputs;
-                    for i in 0..input.len() {
-                        grad[offset + row + i] += d * input[i];
-                    }
-                    if k > 0 {
-                        for i in 0..l.inputs {
-                            back[i] += d * l.w[row + i];
-                        }
-                    }
-                    if sparse {
-                        for &a in on {
-                            grad[offset + row + dense.len() + a as usize] += d * PIXEL;
-                        }
-                    }
-                    grad[offset + l.w.len() + o] += d;
-                }
-                if k > 0 {
-                    for (b, a) in back.iter_mut().zip(input) {
-                        if *a <= 0.0 {
-                            *b = 0.0;
-                        }
-                    }
-                }
-                delta = back;
-            }
-        }
-        let batch = xs.len() as f32;
-        self.steps += 1;
-        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
-        let (c1, c2) = (
-            1.0 - b1.powi(self.steps as i32),
-            1.0 - b2.powi(self.steps as i32),
-        );
-        let mut k = 0;
-        for l in self.layers.iter_mut() {
-            for p in l.w.iter_mut().chain(l.b.iter_mut()) {
-                let g = grad[k] / batch;
-                self.m[k] = b1 * self.m[k] + (1.0 - b1) * g;
-                self.v[k] = b2 * self.v[k] + (1.0 - b2) * g * g;
-                *p -= rate * (self.m[k] / c1) / ((self.v[k] / c2).sqrt() + eps);
-                k += 1;
-            }
-        }
-        loss / batch
+        let mut grad = vec![0.0f32; self.params()];
+        let loss: f32 = xs
+            .iter()
+            .zip(ys)
+            .map(|(&(dense, on), &y)| self.backward(dense, on, y, &mut grad, false).0)
+            .sum();
+        self.apply(&grad, xs.len() as f32, rate);
+        loss / xs.len() as f32
     }
 
     /// The same network with `inputs` inputs in all, the new ones weighted
@@ -316,9 +366,7 @@ impl Net {
         let n = layers.iter().map(|l| l.w.len() + l.b.len()).sum();
         Net {
             layers,
-            m: vec![0.0; n],
-            v: vec![0.0; n],
-            steps: 0,
+            adam: Adam::new(n),
         }
     }
 
@@ -374,10 +422,58 @@ impl Net {
 }
 
 /// A standard normal sample (Box–Muller).
-fn normal(rng: &mut Rng) -> f32 {
+pub(crate) fn normal(rng: &mut Rng) -> f32 {
     let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     let v = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     ((-2.0 * (u.max(1e-12)).ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
+}
+
+/// Either kind of evaluator: a fully connected network ([`Net`]), or a
+/// convolutional one ([`crate::conv::ConvNet`]) that scans the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Model {
+    Net(Net),
+    Conv(crate::conv::ConvNet),
+}
+
+impl Model {
+    /// The predicted points still to come (÷ `SCALE`) after a position.
+    pub fn value(&self, seen: &Seen) -> f32 {
+        match self {
+            Model::Net(n) => n.value(seen),
+            Model::Conv(c) => c.value(seen),
+        }
+    }
+
+    /// One Adam step on the mean squared error over a batch; returns it.
+    pub fn train(&mut self, xs: &[&Seen], ys: &[f32], rate: f32) -> f32 {
+        match self {
+            Model::Net(n) => {
+                let xs: Vec<(&[f32], &[u16])> = xs
+                    .iter()
+                    .map(|x| (&x.summary[..], &x.picture[..]))
+                    .collect();
+                n.train(&xs, ys, rate)
+            }
+            Model::Conv(c) => c.train(xs, ys, rate),
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        match self {
+            Model::Net(n) => n.to_text(),
+            Model::Conv(c) => c.to_text(),
+        }
+    }
+
+    /// Weights saved by `to_text`, of either kind.
+    pub fn from_text(text: &str) -> Option<Model> {
+        if text.starts_with("conv") {
+            crate::conv::ConvNet::from_text(text).map(Model::Conv)
+        } else {
+            Net::from_text(text).map(Model::Net)
+        }
+    }
 }
 
 /// Tiles still to come after `value` is placed on `board`.
@@ -394,7 +490,7 @@ fn left_after(board: &Board, value: u8) -> [u8; 10] {
 /// symmetric pieces list it twice), with what the network sees after it and
 /// its worth: points now plus the predicted points still to come (none
 /// after the last tile).
-fn rated(net: &Net, board: &Board, value: u8, left: &[u8; 10]) -> Vec<(Move, Seen, f32)> {
+fn rated(net: &Model, board: &Board, value: u8, left: &[u8; 10]) -> Vec<(Move, Seen, f32)> {
     let mut moves = board.find_valid_moves(value);
     if shape(value, 0).rows == shape(value, 2).rows {
         moves.retain(|m| m.rot < 2);
@@ -427,7 +523,7 @@ pub struct Lookahead {
 /// `look` says. With probability `explore`, a random legal move instead.
 /// Returns the move and what the network saw after it.
 pub fn choose(
-    net: &Net,
+    net: &Model,
     board: &Board,
     value: u8,
     look: Lookahead,
@@ -540,7 +636,7 @@ mod tests {
         let mut board = Board::new();
         for &v in &crate::game::shuffled_tiles(&mut rng) {
             let look = Lookahead { top: 3, samples: 2 };
-            let (mv, x) = choose(&net, &board, v, look, 0.1, &mut rng);
+            let (mv, x) = choose(&Model::Net(net.clone()), &board, v, look, 0.1, &mut rng);
             assert!(board.is_valid_move(v, mv));
             assert!(x.summary.iter().all(|f| f.is_finite()));
             assert!(x.picture.iter().all(|&k| (k as usize) < PICTURE));

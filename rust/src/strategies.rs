@@ -7,7 +7,7 @@
 
 use crate::board::{Board, Move};
 use crate::game::TILES;
-use crate::learn::{self, Lookahead, Net};
+use crate::learn::{self, Lookahead, Model};
 use crate::matching;
 use crate::piece::shape;
 use crate::rng::Rng;
@@ -81,7 +81,7 @@ pub enum Strategy {
     /// `learned:file=PATH,top=K,samples=S` (by default runs/selfplay/best.txt,
     /// no lookahead).
     Learned {
-        net: Box<Net>,
+        net: Box<Model>,
         look: Lookahead,
     },
 }
@@ -160,7 +160,7 @@ impl Strategy {
                 }
             }
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let net = Net::from_text(&text).ok_or_else(|| format!("{path}: not a network"))?;
+            let net = Model::from_text(&text).ok_or_else(|| format!("{path}: not a network"))?;
             return Ok(Strategy::Learned {
                 net: Box::new(net),
                 look,
