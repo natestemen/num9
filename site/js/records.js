@@ -1,5 +1,4 @@
-// Recorded plays with the tiles in any order: the 241 record and the best
-// play for each of the next highest scores, replayed on the game screen.
+// Free-order plays, starting with the optimal tower.
 
 import { parsePlay } from "./game.js";
 import { PlayApp } from "./play.js";
@@ -11,7 +10,7 @@ export class RecordsApp {
     this.opts = opts;
     section.insertAdjacentHTML(
       "beforeend",
-      `<div class="record-list box"><div class="box-title">Best play for each of the top ${data.plays.length} scores</div><div class="box-body"><div class="list"></div></div></div>`,
+      `<div class="record-list box"><div class="box-title">Top ${data.plays.length} recorded scores</div><div class="box-body"><div class="list"></div></div></div>`,
     );
     const list = section.querySelector(".list");
     list.innerHTML = data.plays
@@ -28,7 +27,7 @@ export class RecordsApp {
 
   replayOf(k) {
     const p = this.data.plays[k];
-    const name = p.name === "free-order-241" ? "The 241 record" : `A ${p.score} play`;
+    const name = k === 0 ? `Optimal play · ${p.score} points` : `A ${p.score} play`;
     return { name, steps: parsePlay(p.moves) };
   }
 
