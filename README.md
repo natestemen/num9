@@ -75,7 +75,7 @@ rust/Cargo.toml --bin solve -- --seed 42 --level 3 --per-layer 8`.
 terminal game in the browser, running the same engine compiled to
 WebAssembly (`rust/web`). Play with hints, compare your game with the
 engine's on the same deal move by move, try the exactly solved small-deck
-puzzles, and step through the record plays. To build it locally (needs
+puzzles, and step through the optimal 262-point play. To build it locally (needs
 `rustup target add wasm32-unknown-unknown`):
 
 ```sh

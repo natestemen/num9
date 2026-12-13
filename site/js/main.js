@@ -2,12 +2,11 @@
 // address's #fragment) and sends it the keyboard.
 
 import { Engine } from "./engine.js";
-import { geometry } from "./game.js";
+import { geometry, parsePlay } from "./game.js";
 import { Pool } from "./workers.js";
 import { PlayApp } from "./play.js";
 import { ChallengeApp, loadBests } from "./challenges.js";
 import { SandboxApp } from "./sandbox.js";
-import { RecordsApp } from "./records.js";
 import { CompanionApp } from "./companion.js";
 
 const screens = ["play", "companion", "challenges", "records", "about"];
@@ -17,7 +16,6 @@ window.num9 = { apps };
 let active = null;
 let engine;
 let pool;
-let records;
 
 const help = document.getElementById("help");
 const openHelp = () => (help.hidden = false);
@@ -25,6 +23,10 @@ help.addEventListener("click", () => (help.hidden = true));
 
 function route() {
   const [name, ...rest] = location.hash.replace(/^#/, "").split("/");
+  if (name === "records" && rest.length) {
+    history.replaceState(null, "", "#records");
+    return { name };
+  }
   return { name: screens.includes(name) ? name : "play", arg: rest.join("/") || undefined };
 }
 
@@ -73,11 +75,11 @@ async function create(name, arg) {
     return app;
   }
   if (name === "records") {
-    records ??= await (await fetch("data/records.json")).json();
-    return new RecordsApp(section, engine, pool, records, {
-      name: arg && decodeURIComponent(arg),
+    const response = await fetch("data/free-order-262.txt");
+    if (!response.ok) throw new Error("Could not load the 262-point replay");
+    return new PlayApp(section, engine, pool, {
       onHelp: openHelp,
-      onSelect: (name) => history.replaceState(null, "", `#records/${encodeURIComponent(name)}`),
+      replay: { name: "Optimal play · 262 points", steps: parsePlay(await response.text()) },
     });
   }
   return null;
