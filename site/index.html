@@ -47,8 +47,17 @@
         <p class="intro">
           With the tiles in any order, the maximum is <b>262 points</b>. The two 7s on level 5 and the 8 on level 6
           score 118 points between them. Pick a play and step through it with <kbd>←</kbd> <kbd>→</kbd>, or
-          <a href="https://github.com/natestemen/num9/blob/main/records/proof/NMBR9-262.pdf">see all seven levels together</a>.
+          <a href="data/NMBR9-262.pdf">see all seven levels together</a>.
         </p>
+        <details>
+          <summary>Why is 262 the maximum?</summary>
+          <p>
+            The replay shows one way to score 262 with all 20 tiles. To see whether any tower could beat it,
+            the proof first narrows the possibilities to 110,603 ways of assigning tiles to levels that could
+            score at least 263. It then tries to build each one from the top down. Every candidate fails
+            the placement rules, so 262 is the most any draw order can score.
+          </p>
+        </details>
       </section>
       <section id="about" hidden>
         <article>
