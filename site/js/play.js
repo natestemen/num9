@@ -9,6 +9,7 @@ import { Hint } from "./hint.js";
 import { Background } from "./workers.js";
 import { Coach, GameAnalysis, plural } from "./coach.js";
 import { dealCode, link, parseDeal, said, share, squares } from "./share.js";
+import * as journal from "./journal.js";
 import * as theme from "./theme.js";
 import * as ui from "./ui.js";
 
@@ -49,6 +50,11 @@ export class PlayApp {
     this.dealHash = numbered ? `play/${seed}` : `play/t/${dealCode(tiles)}`;
     this.replayName = null;
     this.reset();
+    // Only games dealt here are recorded (not replays, challenges or the
+    // companion, which deal their own way).
+    this.journalId = `${Date.now()}-${seed}`;
+    this.hintsUsed = 0;
+    this.undosUsed = 0;
     this.opts.onDeal?.(this.dealHash);
     this.render();
   }
@@ -67,6 +73,19 @@ export class PlayApp {
     const what = this.dealHash.startsWith("play/t/") ? "these tiles" : `deal #${this.seed}`;
     const outcome = await share(`Play NMBR 9 with me: ${what}, the same tiles in the same order.`, link(this.dealHash));
     this.say(...said(outcome, "a link to this deal"));
+    this.render();
+  }
+
+  /// Copy every game recorded in this browser, as text to paste anywhere.
+  async copyJournal() {
+    const n = journal.games().length;
+    if (!n) {
+      this.say("No finished games recorded yet", "info");
+      this.render();
+      return;
+    }
+    const outcome = await share(journal.text(), link(""));
+    this.say(...said(outcome, plural(n, "recorded game")));
     this.render();
   }
 
@@ -165,6 +184,7 @@ export class PlayApp {
       return;
     }
     this.hint?.stop();
+    this.hintsUsed = (this.hintsUsed ?? 0) + 1;
     this.hint = new Hint(this.pool, this.game, yours, HINT_ROLLOUTS, () => this.render());
     this.suggestion = 0;
     this.showHint = true;
@@ -210,6 +230,17 @@ export class PlayApp {
   /// The engine plays the same tiles, in the same order, to compare with.
   async gameOver() {
     const tiles = this.game.tiles;
+    if (!this.replayName && this.journalId) {
+      journal.save({
+        id: this.journalId,
+        date: new Date().toISOString(),
+        score: this.game.score(),
+        hints: this.hintsUsed ?? 0,
+        undos: this.undosUsed ?? 0,
+        tiles: [...tiles],
+        moves: this.game.pieces.map((p) => ({ value: p.value, layer: p.layer, i: p.i, j: p.j, rot: p.rot })),
+      });
+    }
     if (!this.replayName) {
       // Grade every move, on the worker pool, while the engine plays below.
       this.gameAnalysis = new GameAnalysis(this.pool, this.engine, tiles, this.game.pieces, () => this.renderSoon());
@@ -226,6 +257,7 @@ export class PlayApp {
 
   undo() {
     if (this.game.undo()) {
+      this.undosUsed = (this.undosUsed ?? 0) + 1;
       this.background.stop();
       this.stopCoach();
       this.rival = null;
@@ -337,6 +369,9 @@ export class PlayApp {
         break;
       case "l":
         if (!this.replayName) this.shareScore();
+        break;
+      case "k":
+        this.copyJournal();
         break;
       case "b":
         this.showReview("yours", this.game.tiles.length);
@@ -922,6 +957,7 @@ export class PlayApp {
       return [
         ["a", "game analysis", "a"],
         ["l", "share your score", "l"],
+        ["k", "copy my games", "k"],
         ["b", "review next to the engine", "b"],
         ["n", "new game", "n"],
         ["r", "replay tiles", "r"],
@@ -992,6 +1028,7 @@ export class PlayApp {
     out += actions([
       ...(a ? [["a", "game analysis"]] : []),
       ["l", "share your score"],
+      ["k", "copy all my games"],
       ["b", "review next to the engine's game"],
       ["n", "new game"],
       ["r", "replay these tiles"],
