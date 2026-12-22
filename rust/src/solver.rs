@@ -155,9 +155,23 @@ impl Nested {
         tiles: &[u8],
         seed: u64,
         stop: &AtomicBool,
+        progress: impl FnMut(usize, &Solution),
+    ) -> Solution {
+        self.solve_from(&Board::new(), tiles, seed, stop, progress)
+    }
+
+    /// [`Nested::solve`] from a position: plays `tiles` on top of the tiles
+    /// already on `start`. The moves returned are for `tiles` only; the
+    /// score is the whole board's.
+    pub fn solve_from(
+        &self,
+        start: &Board,
+        tiles: &[u8],
+        seed: u64,
+        stop: &AtomicBool,
         mut progress: impl FnMut(usize, &Solution),
     ) -> Solution {
-        let mut board = Board::new();
+        let mut board = start.clone();
         let mut best = Solution::none();
         let mut played: Vec<Move> = Vec::with_capacity(tiles.len());
         if self.level == 0 {
@@ -237,7 +251,7 @@ impl Nested {
                 );
                 best.moves.truncate(played.len());
                 best.moves.extend(tail.moves);
-                best.score = verify(tiles, &best.moves).expect("playout is legal");
+                best.score = tail.score;
                 return best;
             }
             let next = best.moves[played.len()];

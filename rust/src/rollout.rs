@@ -9,7 +9,9 @@
 use crate::board::{Board, Move, DEPTH};
 use crate::piece::shape;
 use crate::rng::Rng;
+use crate::solver::Nested;
 use crate::strategies::Strategy;
+use std::sync::atomic::AtomicBool;
 
 /// Settings for [`Strategy::MonteCarlo`].
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +27,20 @@ pub struct MonteCarlo {
     /// Spend the budget (`rollouts` for every candidate) by successive
     /// halving instead of evenly: see [`halving`].
     pub halving: bool,
+    /// On turns `boost_turns.0` to `boost_turns.1` (counting from 1,
+    /// inclusive), run `boost` times the simulations, and keep
+    /// `boost_per_layer` candidates a level if that is not 0.
+    pub boost: usize,
+    pub boost_turns: (usize, usize),
+    pub boost_per_layer: usize,
+    /// If above 0, finish each simulated game not with `policy` but with a
+    /// nested search of this level ([`crate::solver::Nested`], keeping
+    /// `hindsight_per_layer` candidates a level, playing out with `policy`)
+    /// that knows the simulated order: perfect-information Monte Carlo. It
+    /// values a position by what good play could build on it, at the price
+    /// of being optimistic (each simulation knows its own future).
+    pub hindsight: usize,
+    pub hindsight_per_layer: usize,
 }
 
 /// Eight candidates a level, narrowed by successive halving: on the same
@@ -41,6 +57,11 @@ impl Default for MonteCarlo {
             }),
             seed: 0,
             halving: true,
+            boost: 1,
+            boost_turns: (1, 20),
+            boost_per_layer: 0,
+            hindsight: 0,
+            hindsight_per_layer: 4,
         }
     }
 }
@@ -93,6 +114,26 @@ fn position_seed(board: &Board, value: u8, seed: u64) -> u64 {
 
 /// Candidates with the best total score over the rollouts (all of them on a tie).
 pub fn monte_carlo(board: &Board, value: u8, moves: &[Move], mc: &MonteCarlo) -> Vec<usize> {
+    let turn = board.pieces().len() + 1;
+    let boosted;
+    let mc = if (mc.boost > 1 || mc.boost_per_layer > 0)
+        && (mc.boost_turns.0..=mc.boost_turns.1).contains(&turn)
+    {
+        boosted = MonteCarlo {
+            rollouts: mc.rollouts * mc.boost.max(1),
+            per_layer: if mc.boost_per_layer > 0 {
+                mc.boost_per_layer
+            } else {
+                mc.per_layer
+            },
+            boost: 1,
+            boost_per_layer: 0,
+            ..mc.clone()
+        };
+        &boosted
+    } else {
+        mc
+    };
     let candidates = candidate_moves(board, value, moves, mc.per_layer);
     if candidates.len() <= 1 {
         return candidates;
@@ -167,12 +208,26 @@ pub fn rollout_totals(
     let mut sim = board.clone();
     let depth = board.pieces().len();
     let mut order = remaining.clone();
+    let nested = Nested {
+        level: mc.hindsight,
+        per_layer: mc.hindsight_per_layer,
+        policy: (*mc.policy).clone(),
+        threads: 1,
+    };
+    let stop = AtomicBool::new(false);
     for _ in 0..mc.rollouts {
         order.copy_from_slice(&remaining);
         rng.shuffle(&mut order);
         let policy_seed = rng.next_u64();
         for (total, &k) in totals.iter_mut().zip(candidates) {
             sim.place(value, moves[k]).expect("legal move");
+            if mc.hindsight > 0 {
+                *total += nested
+                    .solve_from(&sim, &order, policy_seed, &stop, |_, _| {})
+                    .score;
+                sim.undo();
+                continue;
+            }
             let mut policy_rng = Rng::new(policy_seed);
             for &v in &order {
                 let mv = mc.policy.choose(&sim, v, &mut policy_rng);

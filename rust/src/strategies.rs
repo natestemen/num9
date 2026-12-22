@@ -10,6 +10,7 @@ use crate::game::TILES;
 use crate::learn::{self, Lookahead, Model};
 use crate::matching;
 use crate::piece::shape;
+use crate::ready;
 use crate::rng::Rng;
 use crate::rollout::{self, MonteCarlo};
 use crate::support::{values_to_come, Support};
@@ -67,6 +68,32 @@ pub enum Strategy {
         max_low: u8,
         endgame: u8,
         weight: f64,
+    },
+    /// `LowToBase` built to climb: once the ground holds `ground_cap` tiles,
+    /// low tiles go up too (as support for the levels above), and a tile
+    /// going up loses `compact` per cell it widens its level's bounding box
+    /// by, keeping the upper levels tight enough to build on. With
+    /// `support` above 0, spots are scored as in `KeepSupport` with that
+    /// weight instead (and `compact` is ignored). With `ground_cap` 20 and
+    /// `compact` and `support` 0 it is `LowToBase`.
+    Climb {
+        max_low: u8,
+        endgame: u8,
+        ground_cap: u8,
+        compact: f64,
+        support: f64,
+    },
+    /// The move worth most now plus `weight` × the readiness after it: how
+    /// high the tiles still to come worth at least `min_value` could go if
+    /// they arrived now, each on its own pad (see [`crate::ready`]); plus
+    /// `room` × the [`crate::matching`] estimate. Ties: most edges touching.
+    Ready {
+        weight: f64,
+        min_value: u8,
+        base: u8,
+        room: f64,
+        toward: f64,
+        top: u8,
     },
     /// The move scoring most now plus `weight` × the points the tiles still
     /// to come could earn after it (see [`crate::matching`]); ties broken by
@@ -135,6 +162,21 @@ impl Strategy {
                 weight: 0.15,
             },
             "matching" => Strategy::Matching { weight: 0.4 },
+            "ready" => Strategy::Ready {
+                weight: 1.0,
+                min_value: 8,
+                base: 0,
+                room: 0.0,
+                toward: 0.0,
+                top: 0,
+            },
+            "climb" => Strategy::Climb {
+                max_low: 4,
+                endgame: 4,
+                ground_cap: 10,
+                compact: 0.0,
+                support: 0.0,
+            },
             _ => return None,
         })
     }
@@ -176,13 +218,36 @@ impl Strategy {
             let int = || value.parse::<u8>().map_err(|_| bad());
             match (&mut s, key) {
                 (
-                    Strategy::LowToBase { max_low, .. } | Strategy::KeepSupport { max_low, .. },
+                    Strategy::LowToBase { max_low, .. }
+                    | Strategy::KeepSupport { max_low, .. }
+                    | Strategy::Climb { max_low, .. },
                     "max_low",
                 ) => *max_low = int()?,
                 (
-                    Strategy::LowToBase { endgame, .. } | Strategy::KeepSupport { endgame, .. },
+                    Strategy::LowToBase { endgame, .. }
+                    | Strategy::KeepSupport { endgame, .. }
+                    | Strategy::Climb { endgame, .. },
                     "endgame",
                 ) => *endgame = int()?,
+                (Strategy::Climb { ground_cap, .. }, "ground_cap") => *ground_cap = int()?,
+                (Strategy::Ready { weight, .. }, "weight") => {
+                    *weight = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::Ready { min_value, .. }, "min") => *min_value = int()?,
+                (Strategy::Ready { base, .. }, "base") => *base = int()?,
+                (Strategy::Ready { top, .. }, "top") => *top = int()?,
+                (Strategy::Ready { toward, .. }, "toward") => {
+                    *toward = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::Ready { room, .. }, "room") => {
+                    *room = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::Climb { compact, .. }, "compact") => {
+                    *compact = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::Climb { support, .. }, "support") => {
+                    *support = value.parse().map_err(|_| bad())?
+                }
                 (
                     Strategy::KeepSupport { weight, .. } | Strategy::Matching { weight, .. },
                     "weight",
@@ -197,7 +262,25 @@ impl Strategy {
                     mc.halving = value == "1" || value == "true"
                 }
                 (Strategy::MonteCarlo(mc), "policy") => {
-                    *mc.policy = Strategy::from_name(value).ok_or_else(bad)?;
+                    // A policy with settings: name/key=value/key=value.
+                    let nested = value.replacen('/', ":", 1).replace('/', ",");
+                    *mc.policy = Strategy::from_spec(&nested)?;
+                }
+                (Strategy::MonteCarlo(mc), "hindsight") => {
+                    mc.hindsight = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::MonteCarlo(mc), "hindsight_per_layer") => {
+                    mc.hindsight_per_layer = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::MonteCarlo(mc), "boost") => {
+                    mc.boost = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::MonteCarlo(mc), "boost_per_layer") => {
+                    mc.boost_per_layer = value.parse().map_err(|_| bad())?
+                }
+                (Strategy::MonteCarlo(mc), "boost_turns") => {
+                    let (a, b) = value.split_once('-').ok_or_else(bad)?;
+                    mc.boost_turns = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?)
                 }
                 _ => return Err(format!("{name} has no setting {key:?}")),
             }
@@ -225,8 +308,61 @@ impl Strategy {
                 let max_low = (tiles_left > *endgame as usize).then_some(*max_low);
                 keep_support(board, value, &moves, max_low, *weight)
             }
+            Strategy::Climb {
+                max_low,
+                endgame,
+                ground_cap,
+                compact,
+                support,
+            } => {
+                let tiles_left = TILES.saturating_sub(board.pieces().len());
+                let on_ground = board.pieces().iter().filter(|p| p.mv.layer == 0).count();
+                let low = tiles_left > *endgame as usize
+                    && value <= *max_low
+                    && on_ground < *ground_cap as usize;
+                if *support > 0.0 {
+                    // keep_support goes to the ground exactly when given a
+                    // max_low at least the tile's value.
+                    keep_support(board, value, &moves, low.then_some(value), *support)
+                } else {
+                    climb(board, value, &moves, low, *compact)
+                }
+            }
             Strategy::MonteCarlo(mc) => rollout::monte_carlo(board, value, &moves, mc),
             Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
+            Strategy::Ready {
+                weight,
+                min_value,
+                base,
+                room,
+                toward,
+                top,
+            } => {
+                if *top > 0 {
+                    let w = ready::Weights {
+                        weight: *weight,
+                        min_value: *min_value,
+                        base: *base as usize,
+                        room: *room,
+                        toward: *toward,
+                    };
+                    return Decision {
+                        candidates: ready::lookahead(board, value, &moves, w, *top as usize),
+                        moves,
+                    };
+                }
+                let worths = ready::worths(
+                    board,
+                    value,
+                    &moves,
+                    *weight,
+                    *min_value,
+                    *base as usize,
+                    *room,
+                    *toward,
+                );
+                best_then_edges(board, value, &moves, &worths)
+            }
             Strategy::Learned { net, look } => {
                 let (mv, _) = learn::choose(net, board, value, *look, 0.0, &mut Rng::new(0));
                 vec![moves.iter().position(|&m| m == mv).expect("a legal move")]
@@ -279,6 +415,45 @@ fn edges_then_up(board: &Board, value: u8, moves: &[Move], max_low: Option<u8>) 
         .collect()
 }
 
+/// On the ground if `low`, else as high as possible; then most edges
+/// touching, less `compact` per cell the level's bounding box grows by
+/// (above the ground only).
+fn climb(board: &Board, value: u8, moves: &[Move], low: bool, compact: f64) -> Vec<usize> {
+    let options = if low {
+        indices_on_layer(moves, 0)
+    } else {
+        indices_on_layer(moves, max_layer(moves))
+    };
+    let scores: Vec<f64> = options
+        .iter()
+        .map(|&k| {
+            let mv = moves[k];
+            let edges = board.num_edges_touching(value, mv) as f64;
+            if compact == 0.0 || mv.layer == 0 {
+                return edges;
+            }
+            let s = shape(value, mv.rot);
+            let (a, b, c, d) = (mv.i, mv.i + s.h - 1, mv.j, mv.j + s.w - 1);
+            let growth = match board.layer_bbox(mv.layer) {
+                Some((a0, b0, c0, d0)) => {
+                    let area =
+                        |a: usize, b: usize, c: usize, d: usize| ((b - a + 1) * (d - c + 1)) as f64;
+                    area(a0.min(a), b0.max(b), c0.min(c), d0.max(d)) - area(a0, b0, c0, d0)
+                }
+                None => 0.0,
+            };
+            edges - compact * growth
+        })
+        .collect();
+    let best = scores.iter().cloned().fold(f64::MIN, f64::max);
+    options
+        .iter()
+        .zip(&scores)
+        .filter(|(_, &s)| s == best)
+        .map(|(&k, _)| k)
+        .collect()
+}
+
 /// `edges_then_up`, but spots above the ground lose `weight` per cell of
 /// support they strand on the level below.
 fn keep_support(
@@ -315,6 +490,23 @@ fn keep_support(
         .filter(|(_, &s)| s == best)
         .map(|(&k, _)| k)
         .collect()
+}
+
+/// The moves with the highest worth, then most edges touching.
+fn best_then_edges(board: &Board, value: u8, moves: &[Move], worths: &[f64]) -> Vec<usize> {
+    let scores: Vec<(f64, u32)> = worths
+        .iter()
+        .zip(moves)
+        .map(|(&w, &mv)| (w, board.num_edges_touching(value, mv)))
+        .collect();
+    let best = scores.iter().copied().fold((f64::MIN, 0), |a, s| {
+        if s.0 > a.0 || (s.0 == a.0 && s.1 > a.1) {
+            s
+        } else {
+            a
+        }
+    });
+    (0..moves.len()).filter(|&k| scores[k] == best).collect()
 }
 
 /// The moves with the most points now plus `weight` × the estimate of what
@@ -496,6 +688,60 @@ mod tests {
     }
 
     #[test]
+    fn climb_without_a_cap_is_low_to_base() {
+        let mut rng = Rng::new(7);
+        let climb = Strategy::from_spec("climb:ground_cap=20").unwrap();
+        let low = Strategy::from_name("low_to_base").unwrap();
+        for _ in 0..20 {
+            let mut board = Board::new();
+            for value in shuffled_tiles(&mut rng) {
+                let d = low.decide(&board, value);
+                assert_eq!(d, climb.decide(&board, value));
+                board
+                    .place(value, d.moves[*rng.choose(&d.candidates)])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn climb_with_support_and_no_cap_is_keep_support() {
+        let mut rng = Rng::new(9);
+        let climb = Strategy::from_spec("climb:ground_cap=20,support=0.15").unwrap();
+        let keep = Strategy::from_name("keep_support").unwrap();
+        for _ in 0..10 {
+            let mut board = Board::new();
+            for value in shuffled_tiles(&mut rng) {
+                let d = keep.decide(&board, value);
+                assert_eq!(d, climb.decide(&board, value));
+                board
+                    .place(value, d.moves[*rng.choose(&d.candidates)])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn climb_sends_low_tiles_up_past_the_cap() {
+        let mut rng = Rng::new(8);
+        let climb = Strategy::from_spec("climb:ground_cap=6").unwrap();
+        for _ in 0..20 {
+            let mut board = Board::new();
+            for value in shuffled_tiles(&mut rng) {
+                let d = climb.decide(&board, value);
+                let top = d.moves.iter().map(|m| m.layer).max().unwrap();
+                let ground = board.pieces().iter().filter(|p| p.mv.layer == 0).count();
+                if ground >= 6 {
+                    assert!(d.candidate_moves().all(|m| m.layer == top));
+                }
+                board
+                    .place(value, d.moves[*rng.choose(&d.candidates)])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn specs_set_strategy_settings() {
         let s =
             Strategy::from_spec("monte_carlo:rollouts=16,per_layer=2,policy=keep_support").unwrap();
@@ -521,6 +767,31 @@ mod tests {
             Strategy::from_name("low_to_base").unwrap()
         );
         assert!(Strategy::from_spec("low_to_base:weight=1").is_err());
+        let Strategy::MonteCarlo(mc) = Strategy::from_spec(
+            "monte_carlo:policy=climb/ground_cap=8/compact=0.2,boost=4,boost_turns=5-10",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!((mc.boost, mc.boost_turns), (4, (5, 10)));
+        assert_eq!(
+            *mc.policy,
+            Strategy::Climb {
+                max_low: 4,
+                endgame: 4,
+                ground_cap: 8,
+                compact: 0.2,
+                support: 0.0,
+            }
+        );
+        assert_eq!(
+            Strategy::from_spec("climb:ground_cap=20")
+                .unwrap()
+                .decide(&Board::new(), 3),
+            Strategy::from_name("low_to_base")
+                .unwrap()
+                .decide(&Board::new(), 3)
+        );
         assert!(Strategy::from_spec("monte_carlo:policy=nope").is_err());
         assert!(Strategy::from_spec("nope").is_err());
     }

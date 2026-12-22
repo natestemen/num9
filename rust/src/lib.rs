@@ -14,6 +14,7 @@ pub mod learn;
 pub mod matching;
 pub mod nrpa;
 pub mod piece;
+pub mod ready;
 pub mod rng;
 pub mod rollout;
 pub mod solver;

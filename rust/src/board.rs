@@ -132,6 +132,11 @@ impl Board {
         self.bbox[layer].map(|b| (b.min_i, b.max_i, b.min_j, b.max_j))
     }
 
+    /// A layer's occupied cells: bit `j` of row `i`.
+    pub fn layer_rows(&self, layer: usize) -> &[u128; HEIGHT] {
+        &self.occ[layer]
+    }
+
     pub fn is_occupied(&self, layer: usize, i: usize, j: usize) -> bool {
         (self.occ[layer][i] >> j) & 1 == 1
     }
