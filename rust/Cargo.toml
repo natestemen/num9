@@ -69,3 +69,7 @@ members = [".", "cli", "web"]
 [profile.release]
 lto = true
 codegen-units = 1
+
+[[bin]]
+name = "ceiling"
+path = "src/bin/ceiling.rs"
