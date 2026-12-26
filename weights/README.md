@@ -11,3 +11,5 @@
 | `learned:file=runs/selfplay-conv2/best.txt` | 88.71 ± 0.37 | +0.81 ± 0.44 | 518 / 29 / 453 | 15.9 |
 | `learned:file=runs/selfplay-conv2/latest.txt,top=5,samples=4` | 93.34 ± 0.35 | +5.44 ± 0.41 | 661 / 29 / 310 | 0.8 |
 | `learned:file=runs/selfplay-pic/latest.txt,top=5,samples=4` | 90.65 ± 0.36 | +2.75 ± 0.42 | 572 / 36 / 392 | 1.4 |
+
+These were measured (and the network trained) before `for_each_spot_above_ground` was fixed to list spots far from the tiles already on their level. With the fix, on the same 1000 deals, `conv-239k.txt` without lookahead scores 88.74 ± 0.38, against 88.82 ± 0.35 before; with lookahead it hasn't been measured again.
