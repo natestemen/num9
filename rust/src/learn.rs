@@ -485,7 +485,7 @@ impl Model {
 }
 
 /// Tiles still to come after `value` is placed on `board`.
-fn left_after(board: &Board, value: u8) -> [u8; 10] {
+pub fn left_after(board: &Board, value: u8) -> [u8; 10] {
     let mut left = [2u8; 10];
     for p in board.pieces() {
         left[p.value as usize] -= 1;

@@ -17,6 +17,7 @@ pub mod piece;
 pub mod ready;
 pub mod rng;
 pub mod rollout;
+pub mod sight;
 pub mod solver;
 pub mod strategies;
 pub mod support;
