@@ -318,10 +318,11 @@ impl Board {
             if layer > 0 && self.layer_is_empty(layer - 1) {
                 break;
             }
-            // Search around this layer's pieces, or the layer below's if it is empty.
-            let bb = self.bbox[layer]
-                .or(self.bbox[layer.saturating_sub(1)])
-                .unwrap();
+            // A piece that must touch this layer's pieces is near them. One
+            // that needn't, or the layer's first, can be anywhere on the
+            // layer below.
+            let near = self.bbox[layer].filter(|_| S::TOUCHING);
+            let bb = near.or(self.bbox[layer.saturating_sub(1)]).unwrap();
             // Pieces are at most 4 cells across, so the scan reads columns
             // `bb.min_j - 5 ..= bb.max_j + 7` and rows `bb.min_i - 5 .. bb.max_i + 9`.
             // When those columns fit in 64 bits (always, in practice), scan a
@@ -887,6 +888,68 @@ mod tests {
                 b.place(value, mv).unwrap();
             }
         }
+    }
+
+    /// Spots above the ground come from the whole level below, however far
+    /// they are from the tiles already on their level.
+    #[test]
+    fn spots_above_the_ground_match_the_rules_everywhere() {
+        let mut rng = crate::rng::Rng::new(31);
+        let mut far = 0;
+        for game in 0..8 {
+            let mut b = Board::new();
+            // A snug, wide ground, with the odd tile up on it.
+            for value in crate::game::shuffled_tiles(&mut rng) {
+                let up = rng.below(5) == 0;
+                let snug = crate::strategies::Strategy::LowToBase {
+                    max_low: if up { 0 } else { 9 },
+                    endgame: 0,
+                };
+                b.place(value, snug.choose(&b, value, &mut rng)).unwrap();
+            }
+            let on = |l: usize, i: usize, j: usize| {
+                b.pieces().iter().position(|p| {
+                    p.mv.layer == l
+                        && shape(p.value, p.mv.rot)
+                            .cells()
+                            .any(|(r, c)| (p.mv.i + r, p.mv.j + c) == (i, j))
+                })
+            };
+            for value in [1u8, 7, 8] {
+                let mut listed = Vec::new();
+                b.for_each_spot_above_ground(value, |m| listed.push(m));
+                let mut real = Vec::new();
+                for layer in 1..DEPTH {
+                    let Some((i0, i1, j0, j1)) = b.layer_bbox(layer - 1) else {
+                        break;
+                    };
+                    for rot in 0..4 {
+                        for i in i0..=i1 {
+                            for j in j0..=j1 {
+                                let cells = shape(value, rot).cells();
+                                let cells: Vec<_> = cells.map(|(r, c)| (i + r, j + c)).collect();
+                                let free = cells.iter().all(|&(i, j)| on(layer, i, j).is_none());
+                                let under: Option<Vec<_>> =
+                                    cells.iter().map(|&(i, j)| on(layer - 1, i, j)).collect();
+                                if free && under.is_some_and(|u| u.iter().any(|p| *p != u[0])) {
+                                    real.push(Move::new(layer, i, j, rot));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(listed, real, "game {game}, tile {value}\n{b}");
+                // Further off than any tile touching one on the level.
+                let is_far = |m: &&Move| {
+                    let s = shape(value, m.rot);
+                    b.layer_bbox(m.layer).is_some_and(|(a, z, l, r)| {
+                        m.i + s.h < a || m.i > z + 1 || m.j + s.w < l || m.j > r + 1
+                    })
+                };
+                far += real.iter().filter(is_far).count();
+            }
+        }
+        assert!(far > 0, "no spot was far from its level's tiles");
     }
 
     #[test]

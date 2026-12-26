@@ -12,10 +12,7 @@
 //! whether a border between two tiles runs along the cell's right or bottom
 //! side there (a tile above must rest on two), and, for each value still to
 //! come and each level above the ground, whether that tile could cover the
-//! cell. The summary numbers are laid out as in [`crate::learn::features`],
-//! but count every spot: `features` misses those more than a tile's width
-//! from the tiles already on their level (and the networks trained on it
-//! are used to that, so it stays as it is).
+//! cell. The summary numbers are those of [`crate::learn::features`].
 
 #![allow(clippy::needless_range_loop)] // lanes and rows go side by side
 
@@ -626,13 +623,7 @@ mod tests {
                         .sum::<u32>();
                     assert_eq!(any, room[l]);
                 }
-                // Everything else in the summary is as `features` has it.
-                let (ours, theirs) = (scene.summary(), features(&board, &left).summary);
-                assert_eq!(ours[..22], theirs[..22]);
-                assert_eq!(ours[FEATURES - 1], theirs[FEATURES - 1]);
-                for k in 22..FEATURES - 1 {
-                    assert!(ours[k] >= theirs[k]);
-                }
+                assert_eq!(scene.summary(), features(&board, &left).summary);
                 board.undo();
             }
         }
