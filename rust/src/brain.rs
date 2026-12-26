@@ -1,5 +1,5 @@
 //! A bigger, faster evaluator than [`crate::conv`], trained by
-//! `ml/train.py` and played here.
+//! [`crate::teach`] and played here.
 //!
 //! Like the others it predicts the points still to come after a move, from
 //! what [`crate::sight`] sees. Every cell of the ground, and one around it,
@@ -22,10 +22,10 @@ use crate::rng::Rng;
 use crate::sight::{half_turn, Scene, CHANNELS};
 
 /// Numbers handled at once (an AVX register).
-const LANE: usize = 8;
+pub(crate) const LANE: usize = 8;
 type Lane = [f32; LANE];
 /// Cells are summed, then divided by this, for the mean's place in the head.
-const CELLS: f32 = 100.0;
+pub(crate) const CELLS: f32 = 100.0;
 
 /// `a × b + c`, fused when the processor can (and the caller was compiled
 /// for that: elsewhere a fused one is a slow library call).
@@ -45,34 +45,34 @@ fn lane(xs: &[f32], k: usize) -> &Lane {
 
 /// One cell of a block: filter its 3x3 neighbourhood (the top left
 /// neighbour is at `at` in `x`, whose rows are `stride` long), mix the
-/// components, and write what survives ReLU to `to`.
+/// components, and write what survives ReLU to `to`. The filtered values,
+/// which training needs, are left in `f`.
 #[inline(always)]
-fn cell<const F: bool, const K: usize>(
+pub(crate) fn cell<const F: bool, const K: usize>(
     block: &Block,
     x: &[f32],
     at: usize,
     stride: usize,
+    f: &mut [f32],
     to: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
     if F {
         // SAFETY: fused paths only run on processors with AVX2 and FMA, and
         // the function checks the lengths it reads.
-        return unsafe { cell_avx2::<K>(block, x, at, stride, to) };
+        return unsafe { cell_avx2::<K>(block, x, at, stride, f, to) };
     }
     let c = K * LANE;
-    let mut f = [[0.0f32; LANE]; K];
+    f.fill(0.0);
     for d in 0..9 {
         let from = &x[at + d / 3 * stride + d % 3 * c..][..c];
         let by = &block.filter[d * c..(d + 1) * c];
-        for k in 0..K {
-            for n in 0..LANE {
-                f[k][n] += from[k * LANE + n] * by[k * LANE + n];
-            }
+        for n in 0..c {
+            f[n] += from[n] * by[n];
         }
     }
     to.copy_from_slice(&block.b);
-    for (v, row) in f.iter().flatten().zip(block.mix.chunks_exact(c)) {
+    for (v, row) in f.iter().zip(block.mix.chunks_exact(c)) {
         for (t, m) in to.iter_mut().zip(row) {
             *t += v * m;
         }
@@ -90,13 +90,13 @@ unsafe fn cell_avx2<const K: usize>(
     x: &[f32],
     at: usize,
     stride: usize,
+    f: &mut [f32],
     to: &mut [f32],
 ) {
     use std::arch::x86_64::*;
     let c = K * LANE;
-    assert!(x.len() >= at + 2 * stride + 3 * c && to.len() == c);
+    assert!(x.len() >= at + 2 * stride + 3 * c && to.len() == c && f.len() == c);
     assert!(block.filter.len() == 9 * c && block.mix.len() == c * c && block.b.len() == c);
-    let mut f = [[0.0f32; LANE]; K];
     let (x, by) = (x.as_ptr().add(at), block.filter.as_ptr());
     for k in 0..K {
         let mut sum = _mm256_setzero_ps();
@@ -104,14 +104,14 @@ unsafe fn cell_avx2<const K: usize>(
             let from = _mm256_loadu_ps(x.add(d / 3 * stride + d % 3 * c + k * LANE));
             sum = _mm256_fmadd_ps(from, _mm256_loadu_ps(by.add(d * c + k * LANE)), sum);
         }
-        _mm256_storeu_ps(f[k].as_mut_ptr(), sum);
+        _mm256_storeu_ps(f.as_mut_ptr().add(k * LANE), sum);
     }
     let mut out = [_mm256_setzero_ps(); K];
     for k in 0..K {
         out[k] = _mm256_loadu_ps(block.b.as_ptr().add(k * LANE));
     }
     let m = block.mix.as_ptr();
-    let f = f.as_ptr() as *const f32;
+    let f = f.as_ptr();
     for i in 0..c {
         let v = _mm256_broadcast_ss(&*f.add(i));
         for k in 0..K {
@@ -126,11 +126,11 @@ unsafe fn cell_avx2<const K: usize>(
 
 /// A fully connected layer, weights grouped by input.
 #[derive(Clone, Debug, PartialEq)]
-struct Dense {
-    inputs: usize,
-    outputs: usize,
-    w: Vec<f32>,
-    b: Vec<f32>,
+pub(crate) struct Dense {
+    pub(crate) inputs: usize,
+    pub(crate) outputs: usize,
+    pub(crate) w: Vec<f32>,
+    pub(crate) b: Vec<f32>,
 }
 
 impl Dense {
@@ -151,7 +151,7 @@ impl Dense {
 
 /// Fully connected layers with ReLU between them and one output.
 #[derive(Clone, Debug, PartialEq)]
-struct Mlp(Vec<Dense>);
+pub(crate) struct Mlp(pub(crate) Vec<Dense>);
 
 impl Mlp {
     #[inline(always)]
@@ -168,27 +168,27 @@ impl Mlp {
 
 /// A residual block: `x += relu(mix × filter(x) + b)`.
 #[derive(Clone, Debug, PartialEq)]
-struct Block {
+pub(crate) struct Block {
     /// 9 × width: the 3x3 filters, neighbour by neighbour.
-    filter: Vec<f32>,
+    pub(crate) filter: Vec<f32>,
     /// width × width, grouped by input.
-    mix: Vec<f32>,
-    b: Vec<f32>,
+    pub(crate) mix: Vec<f32>,
+    pub(crate) b: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Brain {
     /// Numbers per cell, a multiple of 8.
-    width: usize,
+    pub(crate) width: usize,
     /// CHANNELS × width.
-    embed: Vec<f32>,
+    pub(crate) embed: Vec<f32>,
     /// width.
-    base: Vec<f32>,
+    pub(crate) base: Vec<f32>,
     /// FEATURES × width: the summary's part in every cell.
-    global: Vec<f32>,
-    blocks: Vec<Block>,
-    head: Mlp,
-    quick: Mlp,
+    pub(crate) global: Vec<f32>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) head: Mlp,
+    pub(crate) quick: Mlp,
 }
 
 /// Working space, kept between evaluations.
@@ -196,9 +196,10 @@ pub struct Brain {
 pub struct Buffers {
     x: Vec<f32>,
     z: Vec<f32>,
+    f: Vec<f32>,
     head: Vec<f32>,
     a: Vec<f32>,
-    b: Vec<f32>,
+    pub(crate) b: Vec<f32>,
 }
 
 impl Brain {
@@ -257,16 +258,55 @@ impl Brain {
         buf: &mut Buffers,
     ) {
         let c = K * LANE;
+        let Buffers { x, z, f, head, .. } = buf;
+        let (h, w) = self.start::<F, K>(scene, summary, x);
+        let stride = (w + 2) * c;
+        f.clear();
+        f.resize(c, 0.0);
+        z.clear();
+        z.resize(h * w * c, 0.0);
+        for block in &self.blocks {
+            // Every cell's output is worked out before any is added.
+            for (k, to) in z.chunks_exact_mut(c).enumerate() {
+                cell::<F, K>(block, x, k / w * stride + k % w * c, stride, f, to);
+            }
+            for r in 0..h {
+                let to = &mut x[(r + 1) * stride + c..][..w * c];
+                for (x, d) in to.iter_mut().zip(&z[r * w * c..(r + 1) * w * c]) {
+                    *x += d;
+                }
+            }
+        }
+        head.clear();
+        head.extend_from_slice(summary);
+        head.resize(FEATURES + 2 * c, 0.0);
+        let (sum, max) = head[FEATURES..].split_at_mut(c);
+        for r in 0..h {
+            for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact(c) {
+                for n in 0..c {
+                    sum[n] += cell[n];
+                    max[n] = max[n].max(cell[n]);
+                }
+            }
+        }
+        sum.iter_mut().for_each(|s| *s /= CELLS);
+    }
+
+    /// What every cell starts as, in rows of the frame's columns with a
+    /// border of zeros all around; returns the frame's rows and columns.
+    #[inline(always)]
+    pub(crate) fn start<const F: bool, const K: usize>(
+        &self,
+        scene: &Scene,
+        summary: &[f32; FEATURES],
+        x: &mut Vec<f32>,
+    ) -> (usize, usize) {
+        let c = K * LANE;
         let (top, h, edge, w) = scene.frame();
-        // Cells in rows of `w`, with a border of zeros all around.
         let stride = (w + 2) * c;
         let size = (h + 2) * stride;
-        let Buffers { x, z, head, .. } = buf;
         x.clear();
         x.resize(size, 0.0);
-        z.clear();
-        z.resize(c, 0.0);
-
         let mut base = [[0.0f32; LANE]; K];
         for k in 0..K {
             base[k] = *lane(&self.base, k);
@@ -305,46 +345,10 @@ impl Brain {
             }
         }
         x.iter_mut().for_each(|x| *x = x.max(0.0));
-
-        for block in &self.blocks {
-            // Every cell's output is worked out before any is added.
-            let mut held = std::mem::take(z);
-            held.clear();
-            held.resize(h * w * c, 0.0);
-            for r in 0..h {
-                for j in 0..w {
-                    let to = &mut held[(r * w + j) * c..][..c];
-                    cell::<F, K>(block, x, r * stride + j * c, stride, to);
-                }
-            }
-            for r in 0..h {
-                let to = &mut x[(r + 1) * stride + c..][..w * c];
-                for (x, d) in to.iter_mut().zip(&held[r * w * c..(r + 1) * w * c]) {
-                    *x += d;
-                }
-            }
-            *z = held;
-        }
-
-        let (mut sum, mut max) = ([[0.0f32; LANE]; K], [[0.0f32; LANE]; K]);
-        for r in 0..h {
-            for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact(c) {
-                for k in 0..K {
-                    let v = lane(cell, k);
-                    for n in 0..LANE {
-                        sum[k][n] += v[n];
-                        max[k][n] = max[k][n].max(v[n]);
-                    }
-                }
-            }
-        }
-        head.clear();
-        head.extend_from_slice(summary);
-        head.extend(sum.iter().flatten().map(|s| s / CELLS));
-        head.extend(max.iter().flatten());
+        (h, w)
     }
 
-    /// Weights as `ml/train.py` writes them: a `brain` line with the width,
+    /// Weights as `Brain::to_text` writes them: a `brain` line with the width,
     /// the number of blocks and the hidden sizes of the head and the quick
     /// network, then one line per group of weights.
     pub fn from_text(text: &str) -> Option<Brain> {
@@ -447,6 +451,9 @@ impl Brain {
     }
 }
 
+/// Moves the quick network passes on, unless told otherwise.
+pub const SHORTLIST: usize = 12;
+
 /// How a move is chosen with a [`Brain`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Search {
@@ -462,7 +469,7 @@ pub struct Search {
 impl Default for Search {
     fn default() -> Self {
         Search {
-            keep: 12,
+            keep: SHORTLIST,
             top: 0,
             samples: 0,
         }
@@ -486,8 +493,9 @@ impl<'a> Thinker<'a> {
         }
     }
 
-    /// The best `keep` moves for `value`, best first, with their worth;
-    /// `left` counts the tiles to come after it.
+    /// The best `keep` moves for `value` ([`SHORTLIST`] of them, by the
+    /// quick network alone, when 0), best first, with their worth; `left`
+    /// counts the tiles to come after it.
     pub fn rate(&mut self, board: &Board, value: u8, left: &[u8; 10], keep: usize) -> Vec<Rated> {
         let mut moves = board.find_valid_moves(value);
         if half_turn(value) {
@@ -516,7 +524,7 @@ impl<'a> Thinker<'a> {
             })
             .collect();
         rated.sort_by(|a, b| b.1.total_cmp(&a.1));
-        rated.truncate(keep.max(1));
+        rated.truncate(if keep == 0 { SHORTLIST } else { keep });
         if only.is_none() && keep > 0 {
             for (m, worth) in rated.iter_mut() {
                 scene.after(&before, last, value, *m);

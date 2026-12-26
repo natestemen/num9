@@ -22,6 +22,7 @@ pub mod sight;
 pub mod solver;
 pub mod strategies;
 pub mod support;
+pub mod teach;
 pub mod tower;
 
 #[cfg(feature = "python")]
