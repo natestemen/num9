@@ -73,3 +73,7 @@ codegen-units = 1
 [[bin]]
 name = "ceiling"
 path = "src/bin/ceiling.rs"
+
+[[bin]]
+name = "teach"
+path = "src/bin/teach.rs"

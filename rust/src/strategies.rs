@@ -6,6 +6,7 @@
 //! `tests/golden.rs` check the ports decision-by-decision.
 
 use crate::board::{Board, Move};
+use crate::brain::{Brain, Search, Thinker};
 use crate::game::TILES;
 use crate::learn::{self, Lookahead, Model};
 use crate::matching;
@@ -111,6 +112,13 @@ pub enum Strategy {
         net: Box<Model>,
         look: Lookahead,
     },
+    /// The same idea with a deeper, faster network (see [`crate::brain`] and
+    /// `bin/teach`). From a spec: `brain:file=PATH,keep=K,top=T,samples=S`
+    /// (by default runs/brain/latest.txt, no lookahead).
+    Brain {
+        net: Box<Brain>,
+        search: Search,
+    },
 }
 
 /// A strategy's deterministic output: pick uniformly among `moves[candidates[k]]`.
@@ -206,6 +214,31 @@ impl Strategy {
             return Ok(Strategy::Learned {
                 net: Box::new(net),
                 look,
+            });
+        }
+        if name == "brain" {
+            let mut path = "runs/brain/latest.txt";
+            let mut search = Search::default();
+            for setting in settings.split(',').filter(|kv| !kv.is_empty()) {
+                let bad = || format!("brain takes file, keep, top and samples, not {setting:?}");
+                let (key, value) = setting.split_once('=').ok_or_else(bad)?;
+                let to = match key {
+                    "file" => {
+                        path = value;
+                        continue;
+                    }
+                    "keep" => &mut search.keep,
+                    "top" => &mut search.top,
+                    "samples" => &mut search.samples,
+                    _ => return Err(bad()),
+                };
+                *to = value.parse().map_err(|_| bad())?;
+            }
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let net = Brain::from_text(&text).ok_or_else(|| format!("{path}: not a brain"))?;
+            return Ok(Strategy::Brain {
+                net: Box::new(net),
+                search,
             });
         }
         let mut s =
@@ -365,6 +398,12 @@ impl Strategy {
             }
             Strategy::Learned { net, look } => {
                 let (mv, _) = learn::choose(net, board, value, *look, 0.0, &mut Rng::new(0));
+                vec![moves.iter().position(|&m| m == mv).expect("a legal move")]
+            }
+            Strategy::Brain { net, search } => {
+                let mut rng = Rng::new((board.score() as u64) << 8 | board.pieces().len() as u64);
+                let mut thinker = Thinker::new(net);
+                let (mv, _) = thinker.consider(&mut board.clone(), value, *search, &mut rng)[0];
                 vec![moves.iter().position(|&m| m == mv).expect("a legal move")]
             }
             Strategy::SolidBaseHighTop(w) => solid_base_high_top(board, value, &moves, w),
