@@ -1,0 +1,649 @@
+//! A bigger, faster evaluator than [`crate::conv`], trained by
+//! `ml/train.py` and played here.
+//!
+//! Like the others it predicts the points still to come after a move, from
+//! what [`crate::sight`] sees. Every cell of the ground, and one around it,
+//! starts as the sum of a learned vector for each channel set there, plus
+//! one for the summary numbers, so what matters about a cell can depend on
+//! the tiles to come. Residual blocks then let each cell look at its
+//! neighbours: a 3x3 filter per component, then a mix of the components.
+//! The mean and the maximum over the cells join the summary in a fully
+//! connected head.
+//!
+//! A `quick` network that sees only the summary rates every move first, and
+//! the full one judges its shortlist. With one tile left nothing is
+//! predicted: what it will score is worked out.
+
+#![allow(clippy::needless_range_loop)] // lanes and rows go side by side
+
+use crate::board::{Board, Move};
+use crate::learn::{left_after, FEATURES, SCALE};
+use crate::rng::Rng;
+use crate::sight::{half_turn, Scene, CHANNELS};
+
+/// Numbers handled at once (an AVX register).
+const LANE: usize = 8;
+type Lane = [f32; LANE];
+/// Cells are summed, then divided by this, for the mean's place in the head.
+const CELLS: f32 = 100.0;
+
+/// `a × b + c`, fused when the processor can (and the caller was compiled
+/// for that: elsewhere a fused one is a slow library call).
+#[inline(always)]
+fn fma<const FUSED: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if FUSED {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+#[inline(always)]
+fn lane(xs: &[f32], k: usize) -> &Lane {
+    xs[k * LANE..(k + 1) * LANE].try_into().unwrap()
+}
+
+/// One cell of a block: filter its 3x3 neighbourhood (the top left
+/// neighbour is at `at` in `x`, whose rows are `stride` long), mix the
+/// components, and write what survives ReLU to `to`.
+#[inline(always)]
+fn cell<const F: bool, const K: usize>(
+    block: &Block,
+    x: &[f32],
+    at: usize,
+    stride: usize,
+    to: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if F {
+        // SAFETY: fused paths only run on processors with AVX2 and FMA, and
+        // the function checks the lengths it reads.
+        return unsafe { cell_avx2::<K>(block, x, at, stride, to) };
+    }
+    let c = K * LANE;
+    let mut f = [[0.0f32; LANE]; K];
+    for d in 0..9 {
+        let from = &x[at + d / 3 * stride + d % 3 * c..][..c];
+        let by = &block.filter[d * c..(d + 1) * c];
+        for k in 0..K {
+            for n in 0..LANE {
+                f[k][n] += from[k * LANE + n] * by[k * LANE + n];
+            }
+        }
+    }
+    to.copy_from_slice(&block.b);
+    for (v, row) in f.iter().flatten().zip(block.mix.chunks_exact(c)) {
+        for (t, m) in to.iter_mut().zip(row) {
+            *t += v * m;
+        }
+    }
+    to.iter_mut().for_each(|t| *t = t.max(0.0));
+}
+
+/// [`cell`], with the registers spelled out: left to itself the compiler
+/// keeps the running sums in memory, several times slower.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cell_avx2<const K: usize>(
+    block: &Block,
+    x: &[f32],
+    at: usize,
+    stride: usize,
+    to: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let c = K * LANE;
+    assert!(x.len() >= at + 2 * stride + 3 * c && to.len() == c);
+    assert!(block.filter.len() == 9 * c && block.mix.len() == c * c && block.b.len() == c);
+    let mut f = [[0.0f32; LANE]; K];
+    let (x, by) = (x.as_ptr().add(at), block.filter.as_ptr());
+    for k in 0..K {
+        let mut sum = _mm256_setzero_ps();
+        for d in 0..9 {
+            let from = _mm256_loadu_ps(x.add(d / 3 * stride + d % 3 * c + k * LANE));
+            sum = _mm256_fmadd_ps(from, _mm256_loadu_ps(by.add(d * c + k * LANE)), sum);
+        }
+        _mm256_storeu_ps(f[k].as_mut_ptr(), sum);
+    }
+    let mut out = [_mm256_setzero_ps(); K];
+    for k in 0..K {
+        out[k] = _mm256_loadu_ps(block.b.as_ptr().add(k * LANE));
+    }
+    let m = block.mix.as_ptr();
+    let f = f.as_ptr() as *const f32;
+    for i in 0..c {
+        let v = _mm256_broadcast_ss(&*f.add(i));
+        for k in 0..K {
+            out[k] = _mm256_fmadd_ps(v, _mm256_loadu_ps(m.add(i * c + k * LANE)), out[k]);
+        }
+    }
+    for k in 0..K {
+        let kept = _mm256_max_ps(out[k], _mm256_setzero_ps());
+        _mm256_storeu_ps(to.as_mut_ptr().add(k * LANE), kept);
+    }
+}
+
+/// A fully connected layer, weights grouped by input.
+#[derive(Clone, Debug, PartialEq)]
+struct Dense {
+    inputs: usize,
+    outputs: usize,
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Dense {
+    #[inline(always)]
+    fn run<const FUSED: bool>(&self, x: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(&self.b);
+        for (i, &x) in x.iter().enumerate() {
+            if x != 0.0 {
+                let row = &self.w[i * self.outputs..(i + 1) * self.outputs];
+                for (o, w) in out.iter_mut().zip(row) {
+                    *o = fma::<FUSED>(x, *w, *o);
+                }
+            }
+        }
+    }
+}
+
+/// Fully connected layers with ReLU between them and one output.
+#[derive(Clone, Debug, PartialEq)]
+struct Mlp(Vec<Dense>);
+
+impl Mlp {
+    #[inline(always)]
+    fn run<const FUSED: bool>(&self, x: &[f32], a: &mut Vec<f32>, b: &mut Vec<f32>) -> f32 {
+        self.0[0].run::<FUSED>(x, a);
+        for l in &self.0[1..] {
+            a.iter_mut().for_each(|x| *x = x.max(0.0));
+            l.run::<FUSED>(a, b);
+            std::mem::swap(a, b);
+        }
+        a[0]
+    }
+}
+
+/// A residual block: `x += relu(mix × filter(x) + b)`.
+#[derive(Clone, Debug, PartialEq)]
+struct Block {
+    /// 9 × width: the 3x3 filters, neighbour by neighbour.
+    filter: Vec<f32>,
+    /// width × width, grouped by input.
+    mix: Vec<f32>,
+    b: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brain {
+    /// Numbers per cell, a multiple of 8.
+    width: usize,
+    /// CHANNELS × width.
+    embed: Vec<f32>,
+    /// width.
+    base: Vec<f32>,
+    /// FEATURES × width: the summary's part in every cell.
+    global: Vec<f32>,
+    blocks: Vec<Block>,
+    head: Mlp,
+    quick: Mlp,
+}
+
+/// Working space, kept between evaluations.
+#[derive(Default)]
+pub struct Buffers {
+    x: Vec<f32>,
+    z: Vec<f32>,
+    head: Vec<f32>,
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Brain {
+    /// The predicted points still to come after the position `scene`, whose
+    /// summary is `summary`.
+    pub fn value(&self, scene: &Scene, summary: &[f32; FEATURES], buf: &mut Buffers) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the processor has the features.
+            return SCALE * unsafe { self.forward_avx2(scene, summary, buf) };
+        }
+        SCALE * self.forward::<false>(scene, summary, buf)
+    }
+
+    /// The quick network's prediction, from the summary alone.
+    pub fn quick(&self, summary: &[f32; FEATURES], buf: &mut Buffers) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the processor has the features.
+            return SCALE * unsafe { self.quick_avx2(summary, buf) };
+        }
+        SCALE * self.quick.run::<false>(summary, &mut buf.a, &mut buf.b)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn quick_avx2(&self, summary: &[f32; FEATURES], buf: &mut Buffers) -> f32 {
+        self.quick.run::<true>(summary, &mut buf.a, &mut buf.b)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn forward_avx2(&self, s: &Scene, summary: &[f32; FEATURES], buf: &mut Buffers) -> f32 {
+        self.forward::<true>(s, summary, buf)
+    }
+
+    #[inline(always)]
+    fn forward<const F: bool>(&self, s: &Scene, sum: &[f32; FEATURES], buf: &mut Buffers) -> f32 {
+        match self.width / LANE {
+            2 => self.cells::<F, 2>(s, sum, buf),
+            3 => self.cells::<F, 3>(s, sum, buf),
+            4 => self.cells::<F, 4>(s, sum, buf),
+            6 => self.cells::<F, 6>(s, sum, buf),
+            8 => self.cells::<F, 8>(s, sum, buf),
+            _ => unreachable!("widths are checked when loading"),
+        }
+        self.head.run::<F>(&buf.head, &mut buf.a, &mut buf.b)
+    }
+
+    /// Everything up to the head's input, `K` lanes a cell.
+    #[inline(always)]
+    fn cells<const F: bool, const K: usize>(
+        &self,
+        scene: &Scene,
+        summary: &[f32; FEATURES],
+        buf: &mut Buffers,
+    ) {
+        let c = K * LANE;
+        let (top, h, edge, w) = scene.frame();
+        // Cells in rows of `w`, with a border of zeros all around.
+        let stride = (w + 2) * c;
+        let size = (h + 2) * stride;
+        let Buffers { x, z, head, .. } = buf;
+        x.clear();
+        x.resize(size, 0.0);
+        z.clear();
+        z.resize(c, 0.0);
+
+        let mut base = [[0.0f32; LANE]; K];
+        for k in 0..K {
+            base[k] = *lane(&self.base, k);
+        }
+        for (i, &s) in summary.iter().enumerate() {
+            if s != 0.0 {
+                let row = &self.global[i * c..(i + 1) * c];
+                for k in 0..K {
+                    let r = lane(row, k);
+                    for n in 0..LANE {
+                        base[k][n] = fma::<F>(s, r[n], base[k][n]);
+                    }
+                }
+            }
+        }
+        for r in 0..h {
+            for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact_mut(c) {
+                for k in 0..K {
+                    cell[k * LANE..(k + 1) * LANE].copy_from_slice(&base[k]);
+                }
+            }
+        }
+        for ch in (0..CHANNELS).filter(|&ch| scene.has(ch)) {
+            let e = &self.embed[ch * c..(ch + 1) * c];
+            let rows = &scene.channel(ch)[top..top + h];
+            for (r, &bits) in rows.iter().enumerate() {
+                let mut bits = bits >> edge;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let at = (r + 1) * stride + (j + 1) * c;
+                    for (x, e) in x[at..at + c].iter_mut().zip(e) {
+                        *x += e;
+                    }
+                }
+            }
+        }
+        x.iter_mut().for_each(|x| *x = x.max(0.0));
+
+        for block in &self.blocks {
+            // Every cell's output is worked out before any is added.
+            let mut held = std::mem::take(z);
+            held.clear();
+            held.resize(h * w * c, 0.0);
+            for r in 0..h {
+                for j in 0..w {
+                    let to = &mut held[(r * w + j) * c..][..c];
+                    cell::<F, K>(block, x, r * stride + j * c, stride, to);
+                }
+            }
+            for r in 0..h {
+                let to = &mut x[(r + 1) * stride + c..][..w * c];
+                for (x, d) in to.iter_mut().zip(&held[r * w * c..(r + 1) * w * c]) {
+                    *x += d;
+                }
+            }
+            *z = held;
+        }
+
+        let (mut sum, mut max) = ([[0.0f32; LANE]; K], [[0.0f32; LANE]; K]);
+        for r in 0..h {
+            for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact(c) {
+                for k in 0..K {
+                    let v = lane(cell, k);
+                    for n in 0..LANE {
+                        sum[k][n] += v[n];
+                        max[k][n] = max[k][n].max(v[n]);
+                    }
+                }
+            }
+        }
+        head.clear();
+        head.extend_from_slice(summary);
+        head.extend(sum.iter().flatten().map(|s| s / CELLS));
+        head.extend(max.iter().flatten());
+    }
+
+    /// Weights as `ml/train.py` writes them: a `brain` line with the width,
+    /// the number of blocks and the hidden sizes of the head and the quick
+    /// network, then one line per group of weights.
+    pub fn from_text(text: &str) -> Option<Brain> {
+        let mut lines = text.lines();
+        let mut first = lines.next()?.split_whitespace();
+        if first.next()? != "brain" {
+            return None;
+        }
+        let n: Vec<usize> = first.map(|s| s.parse().ok()).collect::<Option<_>>()?;
+        let &[width, blocks, h1, h2, q1, q2] = &n[..] else {
+            return None;
+        };
+        if ![16, 24, 32, 48, 64].contains(&width) {
+            return None;
+        }
+        let mut next = |len: usize| -> Option<Vec<f32>> {
+            let xs: Vec<f32> = lines
+                .next()?
+                .split_whitespace()
+                .map(|s| s.parse().ok())
+                .collect::<Option<_>>()?;
+            (xs.len() == len).then_some(xs)
+        };
+        let embed = next(CHANNELS * width)?;
+        let base = next(width)?;
+        let global = next(FEATURES * width)?;
+        let blocks = (0..blocks)
+            .map(|_| {
+                Some(Block {
+                    filter: next(9 * width)?,
+                    mix: next(width * width)?,
+                    b: next(width)?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let mut mlp = |sizes: &[usize]| -> Option<Mlp> {
+            sizes
+                .windows(2)
+                .map(|s| {
+                    Some(Dense {
+                        inputs: s[0],
+                        outputs: s[1],
+                        w: next(s[0] * s[1])?,
+                        b: next(s[1])?,
+                    })
+                })
+                .collect::<Option<_>>()
+                .map(Mlp)
+        };
+        let head = mlp(&[FEATURES + 2 * width, h1, h2, 1])?;
+        let quick = mlp(&[FEATURES, q1, q2, 1])?;
+        Some(Brain {
+            width,
+            embed,
+            base,
+            global,
+            blocks,
+            head,
+            quick,
+        })
+    }
+
+    /// Random weights, for tests and timing.
+    pub fn random(width: usize, blocks: usize, hidden: [usize; 4], rng: &mut Rng) -> Brain {
+        let mut some = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| scale * crate::learn::normal(rng)).collect()
+        };
+        let embed = some(CHANNELS * width, 0.3);
+        let base = some(width, 0.1);
+        let global = some(FEATURES * width, 0.1);
+        let blocks = (0..blocks)
+            .map(|_| Block {
+                filter: some(9 * width, 0.3),
+                mix: some(width * width, (1.0 / width as f32).sqrt()),
+                b: some(width, 0.1),
+            })
+            .collect();
+        let mut mlp = |sizes: &[usize]| {
+            Mlp(sizes
+                .windows(2)
+                .map(|s| Dense {
+                    inputs: s[0],
+                    outputs: s[1],
+                    w: some(s[0] * s[1], (1.0 / s[0] as f32).sqrt()),
+                    b: some(s[1], 0.1),
+                })
+                .collect())
+        };
+        let head = mlp(&[FEATURES + 2 * width, hidden[0], hidden[1], 1]);
+        let quick = mlp(&[FEATURES, hidden[2], hidden[3], 1]);
+        Brain {
+            width,
+            embed,
+            base,
+            global,
+            blocks,
+            head,
+            quick,
+        }
+    }
+}
+
+/// How a move is chosen with a [`Brain`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Search {
+    /// Moves the quick network passes on to the full one (0: the quick
+    /// network decides alone).
+    pub keep: usize,
+    /// Moves judged by looking one tile ahead (0: don't look ahead).
+    pub top: usize,
+    /// Draws of the next tile to average over (0: every one that can come).
+    pub samples: usize,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            keep: 12,
+            top: 0,
+            samples: 0,
+        }
+    }
+}
+
+/// A brain at work: the network, and working space.
+pub struct Thinker<'a> {
+    brain: &'a Brain,
+    buf: Buffers,
+}
+
+/// A move and its worth: points now plus the points expected later.
+pub type Rated = (Move, f32);
+
+impl<'a> Thinker<'a> {
+    pub fn new(brain: &'a Brain) -> Thinker<'a> {
+        Thinker {
+            brain,
+            buf: Buffers::default(),
+        }
+    }
+
+    /// The best `keep` moves for `value`, best first, with their worth;
+    /// `left` counts the tiles to come after it.
+    pub fn rate(&mut self, board: &Board, value: u8, left: &[u8; 10], keep: usize) -> Vec<Rated> {
+        let mut moves = board.find_valid_moves(value);
+        if half_turn(value) {
+            moves.retain(|m| m.rot < 2);
+        }
+        let now = |m: &Move| value as f32 * m.layer as f32;
+        let to_come: u8 = left.iter().sum();
+        if to_come == 0 {
+            let best = moves.iter().max_by_key(|m| m.layer).expect("a legal move");
+            return vec![(*best, now(best))];
+        }
+        let before = Scene::new(board, left);
+        let mut scene = before.clone();
+        let mut last = None;
+        let only = (to_come == 1).then(|| left.iter().position(|&c| c > 0).unwrap() as u8);
+        let mut rated: Vec<Rated> = moves
+            .iter()
+            .map(|&m| {
+                scene.after(&before, last, value, m);
+                last = Some(m.layer);
+                let later = match only {
+                    Some(u) => u as f32 * scene.highest(u) as f32,
+                    None => self.brain.quick(&scene.summary(), &mut self.buf),
+                };
+                (m, now(&m) + later)
+            })
+            .collect();
+        rated.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rated.truncate(keep.max(1));
+        if only.is_none() && keep > 0 {
+            for (m, worth) in rated.iter_mut() {
+                scene.after(&before, last, value, *m);
+                last = Some(m.layer);
+                *worth = now(m) + self.brain.value(&scene, &scene.summary(), &mut self.buf);
+            }
+            rated.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        rated
+    }
+
+    /// The moves worth considering, best first, with their worth, judged as
+    /// `search` says.
+    pub fn consider(
+        &mut self,
+        board: &mut Board,
+        value: u8,
+        search: Search,
+        rng: &mut Rng,
+    ) -> Vec<Rated> {
+        let left = left_after(board, value);
+        let mut rated = self.rate(board, value, &left, search.keep);
+        let to_come: u8 = left.iter().sum();
+        // With one tile or none to come, the worths are already exact.
+        if search.top == 0 || rated.len() == 1 || to_come < 2 {
+            return rated;
+        }
+        rated.truncate(search.top);
+        // The next tiles to average over, the same for every move.
+        let mut weights = [0.0f32; 10];
+        if search.samples == 0 || search.samples >= to_come as usize {
+            for v in 0..10 {
+                weights[v] = left[v] as f32 / to_come as f32;
+            }
+        } else {
+            let mut bag: Vec<u8> = (0..10u8)
+                .flat_map(|v| std::iter::repeat_n(v, left[v as usize] as usize))
+                .collect();
+            for k in 0..search.samples {
+                let j = k + rng.below(bag.len() - k);
+                bag.swap(k, j);
+                weights[bag[k] as usize] += 1.0 / search.samples as f32;
+            }
+        }
+        for (m, worth) in rated.iter_mut() {
+            board.place(value, *m).expect("a legal move");
+            let mut later = 0.0;
+            for u in (0..10u8).filter(|&u| weights[u as usize] > 0.0) {
+                let mut after = left;
+                after[u as usize] -= 1;
+                later += weights[u as usize] * self.rate(board, u, &after, search.keep)[0].1;
+            }
+            board.undo();
+            *worth = value as f32 * m.layer as f32 + later;
+        }
+        rated.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::shuffled_tiles;
+
+    fn brain(rng: &mut Rng) -> Brain {
+        Brain::random(16, 2, [16, 8, 16, 8], rng)
+    }
+
+    #[test]
+    fn the_fused_and_plain_paths_agree() {
+        let mut rng = Rng::new(1);
+        let net = brain(&mut rng);
+        let mut board = Board::new();
+        let mut buf = Buffers::default();
+        for v in shuffled_tiles(&mut rng) {
+            let moves = board.find_valid_moves(v);
+            let mv = *rng.choose(&moves);
+            board.place(v, mv).unwrap();
+            let s = Scene::new(&board, &[1; 10]);
+            let a = net.value(&s, &s.summary(), &mut buf);
+            let b = SCALE * net.forward::<false>(&s, &s.summary(), &mut buf);
+            assert!((a - b).abs() < 1e-2 * a.abs().max(1.0), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn plays_legal_moves_and_finishes_exactly() {
+        let mut rng = Rng::new(2);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        for search in [
+            Search {
+                keep: 0,
+                top: 0,
+                samples: 0,
+            },
+            Search {
+                keep: 4,
+                top: 2,
+                samples: 2,
+            },
+        ] {
+            let mut board = Board::new();
+            for (t, v) in shuffled_tiles(&mut rng).into_iter().enumerate() {
+                let rated = thinker.consider(&mut board, v, search, &mut rng);
+                assert_eq!(board.pieces().len(), t);
+                assert!(rated.windows(2).all(|w| w[0].1 >= w[1].1));
+                assert!(board.is_valid_move(v, rated[0].0));
+                if t == 18 {
+                    // The last tile's points are known: no move does better.
+                    let left = left_after(&board, v);
+                    let u = left.iter().position(|&c| c == 1).unwrap() as u8;
+                    let best = board
+                        .find_valid_moves(v)
+                        .into_iter()
+                        .map(|m| {
+                            board.place(v, m).unwrap();
+                            let top = board.find_valid_moves(u).iter().map(|m| m.layer).max();
+                            board.undo();
+                            v as usize * m.layer + u as usize * top.unwrap()
+                        })
+                        .max();
+                    assert_eq!(rated[0].1, best.unwrap() as f32);
+                }
+                board.place(v, rated[0].0).unwrap();
+            }
+        }
+    }
+}

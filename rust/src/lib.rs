@@ -6,6 +6,7 @@
 //! the Python engine before it was removed.
 
 pub mod board;
+pub mod brain;
 pub mod conv;
 pub mod exact;
 pub mod freeorder;
