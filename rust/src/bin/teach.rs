@@ -206,6 +206,7 @@ fn main() {
         }
         kept.drain(..kept.len() - spare);
 
+        // Half the threads learn: two on a core only make it hotter.
         let steps = ((n * TURNS) as f64 * passes / BATCH as f64).ceil() as usize;
         let at = (elapsed / hours).min(1.0) as f32;
         let now =
@@ -216,7 +217,7 @@ fn main() {
                 .map(|_| (rng.below(kept.len()), 1 + rng.below(TURNS), rng.below(4)))
                 .collect();
             let kept = &kept;
-            let (a, b) = pupil.step(BATCH, threads(), now, &|k| {
+            let (a, b) = pupil.step(BATCH, threads().div_ceil(2), now, &|k| {
                 let (g, placed, quarters) = picks[k];
                 let (board, left) = kept[g].position(placed, quarters);
                 Lesson {

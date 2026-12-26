@@ -3,6 +3,7 @@ use num9_core::brain::{Brain, Buffers, Search, Thinker};
 use num9_core::game::shuffled_tiles;
 use num9_core::learn::left_after;
 use num9_core::sight::Scene;
+use num9_core::teach::{Lesson, Pupil};
 use num9_core::{Board, Rng, Strategy};
 use std::time::Instant;
 
@@ -67,6 +68,18 @@ fn main() {
         for (b, v) in &mut at {
             std::hint::black_box(th.consider(b, *v, Search::default(), &mut rng));
         }
-        println!("width {width}, {blocks} blocks: value {value:.1} us, quick {quick:.2} us, a move {:.0} us", us(t, at.len()));
+        let moving = us(t, at.len());
+        // Learning, on one thread.
+        let mut pupil = Pupil::new(net.clone());
+        let lesson = |k: usize| Lesson {
+            scene: scenes[k % scenes.len()].clone(),
+            target: 40.0,
+        };
+        let t = Instant::now();
+        for _ in 0..4 {
+            pupil.step(512, 1, 1e-4, &lesson);
+        }
+        let learning = us(t, 4 * 512);
+        println!("width {width}, {blocks} blocks: value {value:.1} us, quick {quick:.2} us, a move {moving:.0} us, learning {learning:.0} us a position");
     }
 }
