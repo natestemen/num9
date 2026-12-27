@@ -469,7 +469,14 @@ pub struct Search {
     pub top2: usize,
     /// Draws of the second tile to average over (0: every one).
     pub samples2: usize,
+    /// With this many tiles to come or fewer, look on to the end of the
+    /// game, at every order they can come in and the best `top2` replies
+    /// (0: [`REPLIES`]) to each.
+    pub finish: usize,
 }
+
+/// Replies looked into on the way to the end of a game.
+const REPLIES: usize = 3;
 
 impl Default for Search {
     fn default() -> Self {
@@ -479,6 +486,7 @@ impl Default for Search {
             samples: 0,
             top2: 0,
             samples2: 0,
+            finish: 0,
         }
     }
 }
@@ -555,14 +563,20 @@ impl<'a> Thinker<'a> {
         let left = left_after(board, value);
         let mut rated = self.rate(board, value, &left, search.keep);
         let to_come: u8 = left.iter().sum();
+        let ending = to_come as usize <= search.finish;
+        let top = if ending && search.top == 0 {
+            REPLIES
+        } else {
+            search.top
+        };
         // With one tile or none to come, the worths are already exact.
-        if search.top == 0 || rated.len() == 1 || to_come < 2 {
+        if top == 0 || rated.len() == 1 || to_come < 2 {
             return rated;
         }
-        rated.truncate(search.top);
+        rated.truncate(top);
         // The next tiles to average over, the same for every move.
         let mut weights = [0.0f32; 10];
-        if search.samples == 0 || search.samples >= to_come as usize {
+        if ending || search.samples == 0 || search.samples >= to_come as usize {
             for v in 0..10 {
                 weights[v] = left[v] as f32 / to_come as f32;
             }
@@ -577,12 +591,24 @@ impl<'a> Thinker<'a> {
             }
         }
         // How the reply to each is chosen.
-        let reply = Search {
-            keep: search.keep,
-            top: search.top2,
-            samples: search.samples2,
-            top2: 0,
-            samples2: 0,
+        let reply = if ending {
+            let top = if search.top2 == 0 {
+                REPLIES
+            } else {
+                search.top2
+            };
+            Search {
+                top,
+                top2: top,
+                ..search
+            }
+        } else {
+            Search {
+                keep: search.keep,
+                top: search.top2,
+                samples: search.samples2,
+                ..Search::default()
+            }
         };
         for (m, worth) in rated.iter_mut() {
             board.place(value, *m).expect("a legal move");
@@ -647,6 +673,7 @@ mod tests {
                 samples: 2,
                 top2: 2,
                 samples2: 1,
+                finish: 3,
             },
         ] {
             let mut board = Board::new();
@@ -706,6 +733,75 @@ mod tests {
                 }
             }
             board.place(v, rated[0].0).unwrap();
+        }
+    }
+
+    #[test]
+    fn finishing_plays_the_last_tiles_perfectly() {
+        let mut rng = Rng::new(4);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        // Every move and reply, so nothing depends on the network.
+        let all = Search {
+            keep: 10_000,
+            top: 10_000,
+            top2: 10_000,
+            finish: 2,
+            ..Search::default()
+        };
+        let deal = shuffled_tiles(&mut rng);
+        let mut board = Board::new();
+        for &v in &deal[..17] {
+            let mv = thinker.rate(&board, v, &left_after(&board, v), 4)[0].0;
+            board.place(v, mv).unwrap();
+        }
+        let points = |v: u8, m: &Move| v as usize * m.layer;
+        // The most the tiles in this order can still score.
+        fn most(board: &mut Board, tiles: &[u8]) -> usize {
+            let Some((&v, rest)) = tiles.split_first() else {
+                return 0;
+            };
+            let moves = board.find_valid_moves(v);
+            if rest.is_empty() {
+                return v as usize * moves.iter().map(|m| m.layer).max().unwrap();
+            }
+            let mut best = 0;
+            for m in moves {
+                board.place(v, m).unwrap();
+                best = best.max(v as usize * m.layer + most(board, rest));
+                board.undo();
+            }
+            best
+        }
+        let (v, a, b) = (deal[17], deal[18], deal[19]);
+        let rated = thinker.consider(&mut board, v, all, &mut rng);
+        for (m, worth) in rated.iter().step_by(rated.len().div_ceil(12)) {
+            board.place(v, *m).unwrap();
+            let twice = most(&mut board, &[a, b]) + most(&mut board, &[b, a]);
+            board.undo();
+            let expected = points(v, m) as f32 + twice as f32 / 2.0;
+            assert!((worth - expected).abs() < 1e-3, "{worth} {expected}");
+        }
+        // Further from the end, it finishes from every reply.
+        let some = Search {
+            top: 2,
+            top2: 2,
+            finish: 4,
+            ..Search::default()
+        };
+        board.undo();
+        board.undo();
+        let v = deal[15];
+        let left = left_after(&board, v);
+        for (m, worth) in thinker.consider(&mut board, v, some, &mut rng) {
+            let mut expected = points(v, &m) as f32;
+            board.place(v, m).unwrap();
+            for u in (0..10u8).filter(|&u| left[u as usize] > 0) {
+                let best = thinker.consider(&mut board, u, some, &mut rng)[0].1;
+                expected += best * left[u as usize] as f32 / 4.0;
+            }
+            board.undo();
+            assert!((worth - expected).abs() < 1e-3, "{worth} {expected}");
         }
     }
 }
