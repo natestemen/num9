@@ -116,7 +116,8 @@ pub enum Strategy {
     /// `bin/teach`). From a spec: `brain:file=PATH,keep=K,top=T,samples=S`,
     /// `top2` and `samples2` to look a second tile ahead (with `margin`, only
     /// after moves that close to the best), and `finish` to search the last
-    /// tiles to the end (by default runs/brain/latest.txt, no lookahead).
+    /// tiles to the end; `threads` shares one decision among cores (by
+    /// default runs/brain/latest.txt, no lookahead).
     Brain {
         net: Box<Brain>,
         search: Search,
@@ -224,7 +225,7 @@ impl Strategy {
             for setting in settings.split(',').filter(|kv| !kv.is_empty()) {
                 let bad = || {
                     format!(
-                        "brain takes file, keep, top, samples, top2, samples2, finish and margin, not {setting:?}"
+                        "brain takes file, keep, top, samples, top2, samples2, finish, margin and threads, not {setting:?}"
                     )
                 };
                 let (key, value) = setting.split_once('=').ok_or_else(bad)?;
@@ -243,6 +244,7 @@ impl Strategy {
                     "top2" => &mut search.top2,
                     "samples2" => &mut search.samples2,
                     "finish" => &mut search.finish,
+                    "threads" => &mut search.threads,
                     _ => return Err(bad()),
                 };
                 *to = value.parse().map_err(|_| bad())?;

@@ -16,6 +16,9 @@
 
 #![allow(clippy::needless_range_loop)] // lanes and rows go side by side
 
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::thread;
+
 use crate::board::{Board, Move};
 use crate::learn::{left_after, FEATURES, SCALE};
 use crate::rng::Rng;
@@ -476,6 +479,10 @@ pub struct Search {
     /// Look a second tile ahead only after moves that looking one ahead puts
     /// within this many points of the best (0: after all `top` of them).
     pub margin: f32,
+    /// Threads to look ahead on, for one decision at a time (0 or 1: only
+    /// the caller's). The moves chosen are the same, except by chance when
+    /// tiles are drawn (`samples2`).
+    pub threads: usize,
 }
 
 /// Replies looked into on the way to the end of a game.
@@ -491,6 +498,7 @@ impl Default for Search {
             samples2: 0,
             finish: 0,
             margin: 0.0,
+            threads: 0,
         }
     }
 }
@@ -612,6 +620,7 @@ impl<'a> Thinker<'a> {
             Search {
                 top,
                 top2: top,
+                threads: 0,
                 ..search
             }
         } else {
@@ -622,6 +631,42 @@ impl<'a> Thinker<'a> {
                 ..Search::default()
             }
         };
+        if search.threads > 1 {
+            let next: Vec<u8> = (0..10u8).filter(|&u| weights[u as usize] > 0.0).collect();
+            let jobs = rated.len() * next.len();
+            let (turn, seed) = (AtomicUsize::new(0), rng.next_u64());
+            let worths: Vec<AtomicU32> = (0..jobs).map(|_| AtomicU32::new(0)).collect();
+            let (from, moves) = (&*board, &rated);
+            thread::scope(|s| {
+                for _ in 0..search.threads.min(jobs) {
+                    s.spawn(|| {
+                        let mut thinker = Thinker::new(self.brain);
+                        loop {
+                            let k = turn.fetch_add(1, Relaxed);
+                            if k >= jobs {
+                                break;
+                            }
+                            let mut board = from.clone();
+                            let mut rng = Rng::new(seed ^ k as u64);
+                            board
+                                .place(value, moves[k / next.len()].0)
+                                .expect("a legal move");
+                            let u = next[k % next.len()];
+                            let best = thinker.consider(&mut board, u, reply, &mut rng)[0].1;
+                            worths[k].store(best.to_bits(), Relaxed);
+                        }
+                    });
+                }
+            });
+            for ((m, worth), of) in rated.iter_mut().zip(worths.chunks(next.len())) {
+                let later: f32 = next.iter().zip(of).fold(0.0, |sum, (&u, w)| {
+                    sum + weights[u as usize] * f32::from_bits(w.load(Relaxed))
+                });
+                *worth = value as f32 * m.layer as f32 + later;
+            }
+            rated.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return rated;
+        }
         for (m, worth) in rated.iter_mut() {
             board.place(value, *m).expect("a legal move");
             let mut later = 0.0;
@@ -687,6 +732,7 @@ mod tests {
                 samples2: 1,
                 finish: 3,
                 margin: 1.0,
+                threads: 2,
             },
         ] {
             let mut board = Board::new();
@@ -854,5 +900,32 @@ mod tests {
             board.place(v, every[0].0).unwrap();
         }
         assert!(fewer > 0);
+    }
+
+    #[test]
+    fn threads_find_the_same_moves() {
+        let mut rng = Rng::new(8);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        let alone = Search {
+            keep: 4,
+            top: 3,
+            top2: 2,
+            finish: 3,
+            margin: 2.0,
+            ..Search::default()
+        };
+        let mut board = Board::new();
+        for v in shuffled_tiles(&mut rng) {
+            let rated = thinker.consider(&mut board, v, alone, &mut rng);
+            let shared = Search {
+                threads: 3,
+                ..alone
+            };
+            let before = board.clone();
+            assert_eq!(thinker.consider(&mut board, v, shared, &mut rng), rated);
+            assert_eq!(board.pieces(), before.pieces());
+            board.place(v, rated[0].0).unwrap();
+        }
     }
 }
