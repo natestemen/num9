@@ -1,5 +1,18 @@
 # Trained networks
 
+`brain-2172k.txt`: the bigger evaluator (`brain`) after 2,172,000 self-play games, 12 hours of `teach` on a laptop. Use as `brain:file=weights/brain-2172k.txt,top=5,samples=0`.
+
+`arena --games 1000 --seed 1001`, the same deals as below; `samples=0` averages over every tile that can come next.
+
+| strategy | avg | games/s (8 threads) |
+| --- | --- | --- |
+| `brain:file=weights/brain-2172k.txt` | 94.76 ± 0.37 | 142.7 |
+| `brain:file=weights/brain-2172k.txt,top=5,samples=4` | 97.71 ± 0.37 | 6.6 |
+| `brain:file=weights/brain-2172k.txt,top=5,samples=0` | 98.62 ± 0.37 | 3.3 |
+| `brain:file=weights/brain-2172k.txt,top=10,samples=0` | 98.89 ± 0.37 | 1.7 |
+
+## Older
+
 `conv-239k.txt`: convolutional evaluator after 239,000 self-play games. Use as `learned:file=weights/conv-239k.txt,top=5,samples=4`.
 
 `arena --games 1000 --seed 1001`: 1000 deals, the same for every strategy; ± is one standard error.
