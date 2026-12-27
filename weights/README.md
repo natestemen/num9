@@ -1,6 +1,6 @@
 # Trained networks
 
-`brain-2172k.txt`: the bigger evaluator (`brain`) after 2,172,000 self-play games, 12 hours of `teach` on a laptop. Use as `brain:file=weights/brain-2172k.txt,top=5,samples=0`, or at its strongest so far (about 1.4 seconds a move on one core) with `,top2=4,samples2=0,finish=4,margin=1` as well.
+`brain-2172k.txt`: the bigger evaluator (`brain`) after 2,172,000 self-play games, 12 hours of `teach` on a laptop. Use as `brain:file=weights/brain-2172k.txt,top=5,samples=0`, or at its strongest so far with `,top2=4,samples2=0,finish=4,margin=1` as well: about half a second a move on one core of a laptop, or a quarter with `,threads=8`.
 
 `arena --games 1000 --seed 1001`, the same deals as below; `samples=0` averages over every tile that can come next.
 
