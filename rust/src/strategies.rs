@@ -114,9 +114,9 @@ pub enum Strategy {
     },
     /// The same idea with a deeper, faster network (see [`crate::brain`] and
     /// `bin/teach`). From a spec: `brain:file=PATH,keep=K,top=T,samples=S`,
-    /// `top2` and `samples2` to look a second tile ahead, and `finish` to
-    /// search the last tiles to the end (by default runs/brain/latest.txt,
-    /// no lookahead).
+    /// `top2` and `samples2` to look a second tile ahead (with `margin`, only
+    /// after moves that close to the best), and `finish` to search the last
+    /// tiles to the end (by default runs/brain/latest.txt, no lookahead).
     Brain {
         net: Box<Brain>,
         search: Search,
@@ -224,13 +224,17 @@ impl Strategy {
             for setting in settings.split(',').filter(|kv| !kv.is_empty()) {
                 let bad = || {
                     format!(
-                        "brain takes file, keep, top, samples, top2, samples2 and finish, not {setting:?}"
+                        "brain takes file, keep, top, samples, top2, samples2, finish and margin, not {setting:?}"
                     )
                 };
                 let (key, value) = setting.split_once('=').ok_or_else(bad)?;
                 let to = match key {
                     "file" => {
                         path = value;
+                        continue;
+                    }
+                    "margin" => {
+                        search.margin = value.parse().map_err(|_| bad())?;
                         continue;
                     }
                     "keep" => &mut search.keep,

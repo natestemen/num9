@@ -473,6 +473,9 @@ pub struct Search {
     /// game, at every order they can come in and the best `top2` replies
     /// (0: [`REPLIES`]) to each.
     pub finish: usize,
+    /// Look a second tile ahead only after moves that looking one ahead puts
+    /// within this many points of the best (0: after all `top` of them).
+    pub margin: f32,
 }
 
 /// Replies looked into on the way to the end of a game.
@@ -487,6 +490,7 @@ impl Default for Search {
             top2: 0,
             samples2: 0,
             finish: 0,
+            margin: 0.0,
         }
     }
 }
@@ -552,7 +556,7 @@ impl<'a> Thinker<'a> {
     }
 
     /// The moves worth considering, best first, with their worth, judged as
-    /// `search` says.
+    /// `search` says; with a margin, only those within it.
     pub fn consider(
         &mut self,
         board: &mut Board,
@@ -561,9 +565,17 @@ impl<'a> Thinker<'a> {
         rng: &mut Rng,
     ) -> Vec<Rated> {
         let left = left_after(board, value);
-        let mut rated = self.rate(board, value, &left, search.keep);
         let to_come: u8 = left.iter().sum();
         let ending = to_come as usize <= search.finish;
+        let mut rated = if search.margin > 0.0 && search.top2 > 0 && !ending {
+            let one = Search { top2: 0, ..search };
+            let mut rated = self.consider(board, value, one, rng);
+            let enough = rated[0].1 - search.margin;
+            rated.retain(|r| r.1 >= enough);
+            rated
+        } else {
+            self.rate(board, value, &left, search.keep)
+        };
         let top = if ending && search.top == 0 {
             REPLIES
         } else {
@@ -674,6 +686,7 @@ mod tests {
                 top2: 2,
                 samples2: 1,
                 finish: 3,
+                margin: 1.0,
             },
         ] {
             let mut board = Board::new();
@@ -803,5 +816,43 @@ mod tests {
             board.undo();
             assert!((worth - expected).abs() < 1e-3, "{worth} {expected}");
         }
+    }
+
+    #[test]
+    fn a_margin_leaves_out_moves_far_from_the_best() {
+        let mut rng = Rng::new(6);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        let one = Search {
+            keep: 6,
+            top: 4,
+            ..Search::default()
+        };
+        let two = Search { top2: 2, ..one };
+        let mut board = Board::new();
+        let mut fewer = 0;
+        for v in shuffled_tiles(&mut rng) {
+            let first = thinker.consider(&mut board, v, one, &mut rng);
+            let every = thinker.consider(&mut board, v, two, &mut rng);
+            for margin in [0.5, 1e9] {
+                let some = Search { margin, ..two };
+                let some = thinker.consider(&mut board, v, some, &mut rng);
+                // The close ones, each with the worth it always gets.
+                let close = |m: &Move| {
+                    let worth = first.iter().find(|r| r.0 == *m).unwrap().1;
+                    worth >= first[0].1 - margin
+                };
+                let mut expected = every.clone();
+                expected.retain(|r| close(&r.0));
+                fewer += (expected.len() < every.len()) as usize;
+                if expected.len() > 1 {
+                    assert_eq!(some, expected);
+                } else {
+                    assert_eq!(some[0].0, expected[0].0);
+                }
+            }
+            board.place(v, every[0].0).unwrap();
+        }
+        assert!(fewer > 0);
     }
 }
