@@ -7,7 +7,7 @@
 use std::thread;
 
 use crate::board::{Board, Move, HEIGHT, WIDTH};
-use crate::brain::{cell, Block, Brain, Mlp, Search, Thinker, CELLS, LANE};
+use crate::brain::{cell, Block, Brain, Buffers, Mlp, Search, Thinker, CELLS, LANE};
 use crate::game::shuffled_tiles;
 use crate::learn::{FEATURES, SCALE};
 use crate::piece::shape;
@@ -34,6 +34,19 @@ impl Record {
     /// With probability `explore`, a move is one of the next best few
     /// instead of the best.
     pub fn play(thinker: &mut Thinker, seed: u64, search: Search, explore: f64) -> Record {
+        Record::play_looking(thinker, seed, search, explore, 0.0, search).0
+    }
+
+    /// The same, but with probability `look` a move is chosen by `deep`,
+    /// which looks ahead; what it found out on those turns comes too.
+    pub fn play_looking(
+        thinker: &mut Thinker,
+        seed: u64,
+        search: Search,
+        explore: f64,
+        look: f64,
+        deep: Search,
+    ) -> (Record, Vec<Look>) {
         let deal = shuffled_tiles(&mut Rng::new(seed));
         let mut rng = Rng::new(seed ^ 0x6272_6169_6e00_0000);
         let mut board = Board::new();
@@ -42,11 +55,18 @@ impl Record {
             worth: [0.0; 20],
             explored: [false; 20],
         };
+        let mut looks = Vec::new();
+        let roll = |rng: &mut Rng| (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
         for (k, &v) in deal.iter().enumerate() {
-            let rated = thinker.consider(&mut board, v, search, &mut rng);
+            // The first turn has one move, and the last two are worked out.
+            let looking = look > 0.0 && (1..18).contains(&k) && roll(&mut rng) < look;
+            let how = if looking { deep } else { search };
+            let rated = thinker.consider(&mut board, v, how, &mut rng);
+            if looking && rated.len() > 1 {
+                looks.push(Look::new(&record.tiles[..k], v, &rated));
+            }
             let choices = rated.len().min(EXPLORED);
-            let roll = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
-            let explores = choices > 1 && roll < explore;
+            let explores = roll(&mut rng) < explore && choices > 1;
             let pick = if explores {
                 1 + rng.below(choices - 1)
             } else {
@@ -57,7 +77,7 @@ impl Record {
             record.explored[k] = explores;
             board.place(v, rated[pick].0).expect("a legal move");
         }
-        record
+        (record, looks)
     }
 
     pub fn score(&self) -> usize {
@@ -68,15 +88,7 @@ impl Record {
     /// `quarters` quarter turns (which changes nothing that matters), and
     /// the tiles to come.
     pub fn position(&self, placed: usize, quarters: usize) -> (Board, [u8; 10]) {
-        let mut board = Board::new();
-        let mut left = [2u8; 10];
-        for &(v, m) in &self.tiles[..placed] {
-            board
-                .place(v, turned(v, m, quarters))
-                .expect("a recorded move");
-            left[v as usize] -= 1;
-        }
-        (board, left)
+        position(self.tiles[..placed].iter().copied(), quarters)
     }
 
     /// What each position is taught, the points still to come after 1 to 19
@@ -107,9 +119,8 @@ impl Record {
 
     pub fn to_bytes(&self) -> [u8; Record::BYTES] {
         let mut out = [0; Record::BYTES];
-        for (k, (v, m)) in self.tiles.iter().enumerate() {
-            let four = [v | (m.rot as u8) << 4, m.layer as u8, m.i as u8, m.j as u8];
-            out[4 * k..4 * k + 4].copy_from_slice(&four);
+        for (k, &(v, m)) in self.tiles.iter().enumerate() {
+            out[4 * k..4 * k + 4].copy_from_slice(&pack(v, m));
             out[80 + 4 * k..84 + 4 * k].copy_from_slice(&self.worth[k].to_le_bytes());
             out[160 + k] = self.explored[k] as u8;
         }
@@ -119,18 +130,122 @@ impl Record {
     pub fn from_bytes(b: &[u8]) -> Record {
         assert_eq!(b.len(), Record::BYTES);
         Record {
-            tiles: std::array::from_fn(|k| {
-                let t = &b[4 * k..4 * k + 4];
-                let rot = (t[0] >> 4) as usize;
-                let mv = Move::new(t[1] as usize, t[2] as usize, t[3] as usize, rot);
-                (t[0] & 15, mv)
-            }),
+            tiles: std::array::from_fn(|k| unpack(&b[4 * k..4 * k + 4])),
             worth: std::array::from_fn(|k| {
                 f32::from_le_bytes(b[80 + 4 * k..84 + 4 * k].try_into().unwrap())
             }),
             explored: std::array::from_fn(|k| b[160 + k] != 0),
         }
     }
+}
+
+/// A turn a player looked ahead on: the moves it looked into, and what it
+/// expects to score after each. That is a lesson on every one of them, with
+/// the luck of the next tile averaged out, and on what sets them apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    /// The tiles placed before.
+    before: Vec<(u8, Move)>,
+    value: u8,
+    /// The moves for `value`, and the points still to come after each.
+    pub judged: Vec<(Move, f32)>,
+}
+
+/// Moves kept of a look.
+const JUDGED: usize = 5;
+
+impl Look {
+    /// From moves and their worth, best first.
+    fn new(before: &[(u8, Move)], value: u8, rated: &[(Move, f32)]) -> Look {
+        Look {
+            before: before.to_vec(),
+            value,
+            judged: rated
+                .iter()
+                .take(JUDGED)
+                .map(|&(m, worth)| (m, worth - value as f32 * m.layer as f32))
+                .collect(),
+        }
+    }
+
+    /// The position after the `n`th move judged, as [`Record::position`].
+    pub fn position(&self, n: usize, quarters: usize) -> (Board, [u8; 10]) {
+        let last = (self.value, self.judged[n].0);
+        position(self.before.iter().copied().chain([last]), quarters)
+    }
+
+    /// How far `brain` is from what looking found: on average over the
+    /// moves (above it: positive), and the variance around that, which is
+    /// what can make it choose another move.
+    pub fn error(&self, brain: &Brain, buf: &mut Buffers) -> (f64, f64) {
+        let off: Vec<f64> = (0..self.judged.len())
+            .map(|n| {
+                let (board, left) = self.position(n, 0);
+                let scene = Scene::new(&board, &left);
+                (brain.value(&scene, &scene.summary(), buf) - self.judged[n].1) as f64
+            })
+            .collect();
+        let mean = off.iter().sum::<f64>() / off.len() as f64;
+        let var = off.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / off.len() as f64;
+        (mean, var)
+    }
+
+    /// Bytes a look takes in a file.
+    pub const BYTES: usize = 84 + 8 * JUDGED;
+
+    pub fn to_bytes(&self) -> [u8; Look::BYTES] {
+        let mut out = [0; Look::BYTES];
+        for (k, &(v, m)) in self.before.iter().enumerate() {
+            out[4 * k..4 * k + 4].copy_from_slice(&pack(v, m));
+        }
+        out[80] = self.before.len() as u8;
+        out[81] = self.judged.len() as u8;
+        for (k, &(m, later)) in self.judged.iter().enumerate() {
+            let at = 84 + 8 * k;
+            out[at..at + 4].copy_from_slice(&pack(self.value, m));
+            out[at + 4..at + 8].copy_from_slice(&later.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Look {
+        assert_eq!(b.len(), Look::BYTES);
+        let four = |at: usize| &b[at..at + 4];
+        Look {
+            before: (0..b[80] as usize).map(|k| unpack(four(4 * k))).collect(),
+            value: unpack(four(84)).0,
+            judged: (0..b[81] as usize)
+                .map(|k| {
+                    let later = f32::from_le_bytes(four(88 + 8 * k).try_into().unwrap());
+                    (unpack(four(84 + 8 * k)).1, later)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A tile and its place in four bytes.
+fn pack(v: u8, m: Move) -> [u8; 4] {
+    [v | (m.rot as u8) << 4, m.layer as u8, m.i as u8, m.j as u8]
+}
+
+fn unpack(t: &[u8]) -> (u8, Move) {
+    let rot = (t[0] >> 4) as usize;
+    let mv = Move::new(t[1] as usize, t[2] as usize, t[3] as usize, rot);
+    (t[0] & 15, mv)
+}
+
+/// The position these tiles make, with the board turned, and what is left.
+fn position(tiles: impl Iterator<Item = (u8, Move)>, quarters: usize) -> (Board, [u8; 10]) {
+    let mut board = Board::new();
+    let mut left = [2u8; 10];
+    for (v, m) in tiles {
+        board
+            .place(v, turned(v, m, quarters))
+            .expect("a recorded move");
+        left[v as usize] -= 1;
+    }
+    (board, left)
 }
 
 /// `mv` after the whole board turns `quarters` quarter turns clockwise.
@@ -716,6 +831,43 @@ mod tests {
             }
             // All of the player's own estimate, and nothing of the outcome.
             assert_eq!(r.targets(0.0), r.worth[1..]);
+        }
+    }
+
+    #[test]
+    fn looks_keep_what_looking_ahead_found() {
+        let brain = Brain::random(16, 1, [8, 8, 8, 8], &mut Rng::new(1));
+        let mut thinker = Thinker::new(&brain);
+        let quick = Search {
+            keep: 3,
+            ..Search::default()
+        };
+        let deep = Search { top: 3, ..quick };
+        let mut rng = Rng::new(0);
+        for seed in 0..3 {
+            let (r, looks) = Record::play_looking(&mut thinker, seed, quick, 0.2, 1.0, deep);
+            assert_eq!(looks.len(), 17);
+            for (l, k) in looks.iter().zip(1..) {
+                assert_eq!(&Look::from_bytes(&l.to_bytes()), l);
+                assert_eq!(l.before, r.tiles[..k]);
+                // Looking again finds the same, for the same places.
+                let (mut board, _) = r.position(k, 0);
+                let v = r.tiles[k].0;
+                let again = thinker.consider(&mut board, v, deep, &mut rng);
+                assert_eq!(l.judged.len(), again.len());
+                for (n, &(m, worth)) in again.iter().enumerate() {
+                    let (there, left) = l.position(n, 0);
+                    assert_eq!(there.pieces().last().map(|p| p.value), Some(v));
+                    assert_eq!(there.score() - board.score(), v as i64 * m.layer as i64);
+                    assert_eq!(left.iter().sum::<u8>() as usize, 19 - k);
+                    let points = v as f32 * m.layer as f32;
+                    assert!((l.judged[n].1 + points - worth).abs() < 1e-3);
+                }
+            }
+            // Never looking is plain play.
+            let plain = Record::play(&mut thinker, seed, quick, 0.2);
+            let never = Record::play_looking(&mut thinker, seed, quick, 0.2, 0.0, deep);
+            assert_eq!(never, (plain, vec![]));
         }
     }
 
