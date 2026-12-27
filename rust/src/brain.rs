@@ -464,6 +464,11 @@ pub struct Search {
     pub top: usize,
     /// Draws of the next tile to average over (0: every one that can come).
     pub samples: usize,
+    /// Replies to each of those judged by looking a second tile ahead (0:
+    /// don't).
+    pub top2: usize,
+    /// Draws of the second tile to average over (0: every one).
+    pub samples2: usize,
 }
 
 impl Default for Search {
@@ -472,6 +477,8 @@ impl Default for Search {
             keep: SHORTLIST,
             top: 0,
             samples: 0,
+            top2: 0,
+            samples2: 0,
         }
     }
 }
@@ -569,13 +576,19 @@ impl<'a> Thinker<'a> {
                 weights[bag[k] as usize] += 1.0 / search.samples as f32;
             }
         }
+        // How the reply to each is chosen.
+        let reply = Search {
+            keep: search.keep,
+            top: search.top2,
+            samples: search.samples2,
+            top2: 0,
+            samples2: 0,
+        };
         for (m, worth) in rated.iter_mut() {
             board.place(value, *m).expect("a legal move");
             let mut later = 0.0;
             for u in (0..10u8).filter(|&u| weights[u as usize] > 0.0) {
-                let mut after = left;
-                after[u as usize] -= 1;
-                later += weights[u as usize] * self.rate(board, u, &after, search.keep)[0].1;
+                later += weights[u as usize] * self.consider(board, u, reply, rng)[0].1;
             }
             board.undo();
             *worth = value as f32 * m.layer as f32 + later;
@@ -620,12 +633,20 @@ mod tests {
             Search {
                 keep: 0,
                 top: 0,
-                samples: 0,
+                ..Search::default()
             },
             Search {
                 keep: 4,
                 top: 2,
                 samples: 2,
+                ..Search::default()
+            },
+            Search {
+                keep: 4,
+                top: 2,
+                samples: 2,
+                top2: 2,
+                samples2: 1,
             },
         ] {
             let mut board = Board::new();
@@ -652,6 +673,39 @@ mod tests {
                 }
                 board.place(v, rated[0].0).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn looking_two_tiles_ahead_averages_the_best_replies() {
+        let mut rng = Rng::new(3);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        let one = Search {
+            keep: 4,
+            top: 2,
+            ..Search::default()
+        };
+        let two = Search { top2: 2, ..one };
+        let mut board = Board::new();
+        for v in shuffled_tiles(&mut rng) {
+            let left = left_after(&board, v);
+            let to_come = left.iter().sum::<u8>();
+            let rated = thinker.consider(&mut board, v, two, &mut rng);
+            // An only move, as on the first turn, isn't looked into.
+            if to_come >= 2 && rated.len() > 1 {
+                for &(m, worth) in &rated {
+                    let mut expected = v as f32 * m.layer as f32;
+                    board.place(v, m).unwrap();
+                    for u in (0..10u8).filter(|&u| left[u as usize] > 0) {
+                        let best = thinker.consider(&mut board, u, one, &mut rng)[0].1;
+                        expected += best * left[u as usize] as f32 / to_come as f32;
+                    }
+                    board.undo();
+                    assert!((worth - expected).abs() < 1e-2, "{worth} {expected}");
+                }
+            }
+            board.place(v, rated[0].0).unwrap();
         }
     }
 }

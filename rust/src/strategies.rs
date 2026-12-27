@@ -113,8 +113,9 @@ pub enum Strategy {
         look: Lookahead,
     },
     /// The same idea with a deeper, faster network (see [`crate::brain`] and
-    /// `bin/teach`). From a spec: `brain:file=PATH,keep=K,top=T,samples=S`
-    /// (by default runs/brain/latest.txt, no lookahead).
+    /// `bin/teach`). From a spec: `brain:file=PATH,keep=K,top=T,samples=S`,
+    /// and `top2` and `samples2` to look a second tile ahead (by default
+    /// runs/brain/latest.txt, no lookahead).
     Brain {
         net: Box<Brain>,
         search: Search,
@@ -220,7 +221,11 @@ impl Strategy {
             let mut path = "runs/brain/latest.txt";
             let mut search = Search::default();
             for setting in settings.split(',').filter(|kv| !kv.is_empty()) {
-                let bad = || format!("brain takes file, keep, top and samples, not {setting:?}");
+                let bad = || {
+                    format!(
+                        "brain takes file, keep, top, samples, top2 and samples2, not {setting:?}"
+                    )
+                };
                 let (key, value) = setting.split_once('=').ok_or_else(bad)?;
                 let to = match key {
                     "file" => {
@@ -230,6 +235,8 @@ impl Strategy {
                     "keep" => &mut search.keep,
                     "top" => &mut search.top,
                     "samples" => &mut search.samples,
+                    "top2" => &mut search.top2,
+                    "samples2" => &mut search.samples2,
                     _ => return Err(bad()),
                 };
                 *to = value.parse().map_err(|_| bad())?;
