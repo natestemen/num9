@@ -472,12 +472,21 @@ pub struct Search {
     pub top2: usize,
     /// Draws of the second tile to average over (0: every one).
     pub samples2: usize,
+    /// Replies to each of those judged by looking a third tile ahead (0:
+    /// don't).
+    pub top3: usize,
+    /// Moves the quick network passes on when choosing a reply (0: `keep`).
+    pub keep2: usize,
+    /// Don't look ahead from moves the network puts more than this many
+    /// points behind the best (0: do).
+    pub cut: f32,
     /// With this many tiles to come or fewer, look on to the end of the
     /// game, at every order they can come in and the best `top2` replies
     /// (0: [`REPLIES`]) to each.
     pub finish: usize,
     /// Look a second tile ahead only after moves that looking one ahead puts
-    /// within this many points of the best (0: after all `top` of them).
+    /// within this many points of the best (0: after all `top` of them), and
+    /// a third only after those that looking two ahead does.
     pub margin: f32,
     /// Threads to look ahead on, for one decision at a time (0 or 1: only
     /// the caller's). The moves chosen are the same, except by chance when
@@ -496,6 +505,9 @@ impl Default for Search {
             samples: 0,
             top2: 0,
             samples2: 0,
+            top3: 0,
+            keep2: 0,
+            cut: 0.0,
             finish: 0,
             margin: 0.0,
             threads: 0,
@@ -507,21 +519,44 @@ impl Search {
     /// How the best reply to a move is chosen, to judge the move; `ending`
     /// when that is by looking on to the end of the game.
     fn reply(self, ending: bool) -> Search {
+        let keep = if self.keep2 == 0 {
+            self.keep
+        } else {
+            self.keep2
+        };
+        let how = Search {
+            keep,
+            threads: 0,
+            ..self
+        };
         if ending {
             let top = if self.top2 == 0 { REPLIES } else { self.top2 };
             Search {
                 top,
                 top2: top,
-                threads: 0,
-                ..self
+                ..how
             }
         } else {
             Search {
-                keep: self.keep,
                 top: self.top2,
                 samples: self.samples2,
-                ..Search::default()
+                top2: self.top3,
+                samples2: 0,
+                top3: 0,
+                finish: 0,
+                ..how
             }
+        }
+    }
+
+    /// The same without the furthest look ahead, if it is more than one.
+    fn shallower(self) -> Option<Search> {
+        if self.top3 > 0 {
+            Some(Search { top3: 0, ..self })
+        } else if self.top2 > 0 {
+            Some(Search { top2: 0, ..self })
+        } else {
+            None
         }
     }
 }
@@ -595,17 +630,37 @@ impl<'a> Thinker<'a> {
         search: Search,
         rng: &mut Rng,
     ) -> Vec<Rated> {
+        self.think(board, value, search, rng, false)
+    }
+
+    /// The same; for the `reply` to a move, its worth counts even if there
+    /// is only one worth considering.
+    fn think(
+        &mut self,
+        board: &mut Board,
+        value: u8,
+        search: Search,
+        rng: &mut Rng,
+        reply: bool,
+    ) -> Vec<Rated> {
         let left = left_after(board, value);
         let to_come: u8 = left.iter().sum();
         let ending = to_come as usize <= search.finish;
-        let mut rated = if search.margin > 0.0 && search.top2 > 0 && !ending {
-            let one = Search { top2: 0, ..search };
-            let mut rated = self.consider(board, value, one, rng);
-            let enough = rated[0].1 - search.margin;
-            rated.retain(|r| r.1 >= enough);
-            rated
-        } else {
-            self.rate(board, value, &left, search.keep)
+        let mut rated = match search.shallower() {
+            Some(first) if search.margin > 0.0 && !ending => {
+                let mut rated = self.think(board, value, first, rng, reply);
+                let enough = rated[0].1 - search.margin;
+                rated.retain(|r| r.1 >= enough);
+                rated
+            }
+            _ => {
+                let mut rated = self.rate(board, value, &left, search.keep);
+                if search.cut > 0.0 && to_come > 1 {
+                    let enough = rated[0].1 - search.cut;
+                    rated.retain(|r| r.1 >= enough);
+                }
+                rated
+            }
         };
         let top = if ending && search.top == 0 {
             REPLIES
@@ -613,7 +668,11 @@ impl<'a> Thinker<'a> {
             search.top
         };
         // With one tile or none to come, the worths are already exact.
-        if top == 0 || rated.len() == 1 || to_come < 2 {
+        if top == 0 || to_come < 2 {
+            return rated;
+        }
+        // Nothing to choose between, if that's all there is to it.
+        if rated.len() == 1 && !reply {
             return rated;
         }
         rated.truncate(top);
@@ -694,7 +753,7 @@ impl<'a> Thinker<'a> {
         let to_come: u8 = left_after(board, value).iter().sum();
         let how = search.reply(to_come as usize <= search.finish);
         board.place(value, mv).expect("a legal move");
-        let best = self.consider(board, next, how, rng)[0].1;
+        let best = self.think(board, next, how, rng, true)[0].1;
         board.undo();
         best
     }
@@ -752,6 +811,19 @@ mod tests {
                 finish: 3,
                 margin: 1.0,
                 threads: 2,
+                ..Search::default()
+            },
+            Search {
+                keep: 4,
+                keep2: 3,
+                top: 3,
+                samples: 2,
+                top2: 2,
+                samples2: 1,
+                top3: 1,
+                cut: 5.0,
+                margin: 5.0,
+                ..Search::default()
             },
         ] {
             let mut board = Board::new();
@@ -782,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn looking_two_tiles_ahead_averages_the_best_replies() {
+    fn looking_further_ahead_averages_the_best_replies() {
         let mut rng = Rng::new(3);
         let net = brain(&mut rng);
         let mut thinker = Thinker::new(&net);
@@ -792,11 +864,14 @@ mod tests {
             ..Search::default()
         };
         let two = Search { top2: 2, ..one };
+        let three = Search { top3: 2, ..two };
         let mut board = Board::new();
-        for v in shuffled_tiles(&mut rng) {
+        for (t, v) in shuffled_tiles(&mut rng).into_iter().enumerate() {
             let left = left_after(&board, v);
             let to_come = left.iter().sum::<u8>();
-            let rated = thinker.consider(&mut board, v, two, &mut rng);
+            // Three tiles ahead now and then, as it takes long.
+            let (whole, one) = if t % 6 == 5 { (three, two) } else { (two, one) };
+            let rated = thinker.consider(&mut board, v, whole, &mut rng);
             // An only move, as on the first turn, isn't looked into.
             if to_come >= 2 && rated.len() > 1 {
                 for &(m, worth) in &rated {
@@ -881,6 +956,34 @@ mod tests {
             board.undo();
             assert!((worth - expected).abs() < 1e-3, "{worth} {expected}");
         }
+    }
+
+    #[test]
+    fn a_cut_leaves_out_moves_the_network_rates_low() {
+        let mut rng = Rng::new(7);
+        let net = brain(&mut rng);
+        let mut thinker = Thinker::new(&net);
+        let all = Search {
+            keep: 6,
+            top: 4,
+            ..Search::default()
+        };
+        let cut = Search { cut: 1.0, ..all };
+        let mut board = Board::new();
+        let mut fewer = 0;
+        // The last two tiles' worths are exact: nothing is looked into.
+        for &v in &shuffled_tiles(&mut rng)[..18] {
+            let rated = thinker.rate(&board, v, &left_after(&board, v), 6);
+            let every = thinker.consider(&mut board, v, all, &mut rng);
+            let some = thinker.consider(&mut board, v, cut, &mut rng);
+            let near = rated.iter().filter(|r| r.1 >= rated[0].1 - 1.0);
+            let near: Vec<Move> = near.take(4).map(|r| r.0).collect();
+            assert_eq!(some.len(), near.len());
+            assert!(some.iter().all(|r| near.contains(&r.0)));
+            fewer += (some.len() < every.len()) as usize;
+            board.place(v, every[0].0).unwrap();
+        }
+        assert!(fewer > 0);
     }
 
     #[test]
