@@ -1,5 +1,9 @@
 //! Full games: shuffle the twenty tiles and let a strategy place them in turn.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::thread;
+
 use crate::board::Board;
 use crate::rng::Rng;
 use crate::strategies::Strategy;
@@ -35,23 +39,40 @@ pub fn play_game(strategy: &Strategy, rng: &mut Rng) -> Board {
 /// Scores of `games` games, game `k` seeded with `seed + k` so results do not
 /// depend on how the games are split across threads.
 pub fn play_games(strategy: &Strategy, games: usize, seed: u64, threads: usize) -> Vec<i64> {
+    let seeds: Vec<u64> = (0..games as u64).map(|k| seed.wrapping_add(k)).collect();
+    play_and(strategy, &seeds, threads, |_, board| board.score())
+}
+
+/// What `judge` makes of the final board of the game with each seed.
+pub fn play_and<T: Send>(
+    strategy: &Strategy,
+    seeds: &[u64],
+    threads: usize,
+    judge: impl Fn(u64, &Board) -> T + Sync,
+) -> Vec<T> {
+    let games = seeds.len();
+    let run = |k: usize| judge(seeds[k], &play_game(strategy, &mut Rng::new(seeds[k])));
     let threads = threads.max(1).min(games.max(1));
-    let run = |k: usize| play_game(strategy, &mut Rng::new(seed.wrapping_add(k as u64))).score();
     if threads == 1 {
         return (0..games).map(run).collect();
     }
-    let mut scores = vec![0i64; games];
-    let chunk = games.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (c, out) in scores.chunks_mut(chunk).enumerate() {
-            scope.spawn(move || {
-                for (k, slot) in out.iter_mut().enumerate() {
-                    *slot = run(c * chunk + k);
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(games));
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let k = next.fetch_add(1, Relaxed);
+                if k >= games {
+                    break;
                 }
+                let t = run(k);
+                done.lock().unwrap().push((k, t));
             });
         }
     });
-    scores
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
 }
 
 #[cfg(test)]
