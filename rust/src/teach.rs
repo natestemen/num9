@@ -7,7 +7,7 @@
 use std::thread;
 
 use crate::board::{Board, Move, HEIGHT, WIDTH};
-use crate::brain::{cell, Block, Brain, Buffers, Mlp, Search, Thinker, CELLS, LANE};
+use crate::brain::{cell, pooled, Block, Brain, Buffers, Mlp, Search, Thinker, CELLS, LANE};
 use crate::game::shuffled_tiles;
 use crate::learn::{FEATURES, SCALE};
 use crate::piece::shape;
@@ -343,6 +343,10 @@ struct Tape {
     /// Gradients by `x`, before and after a block.
     d: Vec<f32>,
     before: Vec<f32>,
+    /// All cells pooled before each block that wants it, and what the block
+    /// then adds to every cell alike.
+    pools: Vec<Vec<f32>>,
+    bias: Vec<f32>,
     head: Vec<f32>,
     back: Vec<f32>,
 }
@@ -429,6 +433,33 @@ unsafe fn mix_back<const K: usize>(
     }
 }
 
+/// Go back through [`pooled`]: add to `d`, the gradient by the cells `x`,
+/// what comes from the gradients by their mean and their maximum.
+#[inline(always)]
+fn unpool(x: &[f32], (h, w): (usize, usize), dmean: &[f32], dmax: &[f32], d: &mut [f32]) {
+    let c = dmean.len();
+    let stride = (w + 2) * c;
+    let (mut max, mut top) = (vec![0.0f32; c], vec![usize::MAX; c]);
+    for r in 0..h {
+        for j in 0..w {
+            let at = (r + 1) * stride + (j + 1) * c;
+            let (cell, d) = (&x[at..at + c], &mut d[at..at + c]);
+            for k in 0..c {
+                d[k] += dmean[k] / CELLS;
+                if cell[k] > max[k] {
+                    max[k] = cell[k];
+                    top[k] = at + k;
+                }
+            }
+        }
+    }
+    for k in 0..c {
+        if top[k] != usize::MAX {
+            d[top[k]] += dmax[k];
+        }
+    }
+}
+
 /// A position to learn from.
 pub struct Lesson {
     pub scene: Scene,
@@ -462,6 +493,7 @@ impl Brain {
         let mut out = vec![&self.embed, &self.base, &self.global];
         for b in &self.blocks {
             out.extend([&b.filter, &b.mix, &b.b]);
+            out.extend((!b.pool.is_empty()).then_some(&b.pool));
         }
         for l in self.head.0.iter().chain(&self.quick.0) {
             out.extend([&l.w, &l.b]);
@@ -473,6 +505,7 @@ impl Brain {
         let mut out = vec![&mut self.embed, &mut self.base, &mut self.global];
         for b in &mut self.blocks {
             out.extend([&mut b.filter, &mut b.mix, &mut b.b]);
+            out.extend((!b.pool.is_empty()).then_some(&mut b.pool));
         }
         for l in self.head.0.iter_mut().chain(&mut self.quick.0) {
             out.extend([&mut l.w, &mut l.b]);
@@ -484,11 +517,15 @@ impl Brain {
     pub fn to_text(&self) -> String {
         let hidden = |m: &Mlp| format!("{} {}", m.0[0].outputs, m.0[1].outputs);
         let mut out = format!(
-            "brain {} {} {} {}\n",
+            "brain {} {} {} {}{}\n",
             self.width,
             self.blocks.len(),
             hidden(&self.head),
-            hidden(&self.quick)
+            hidden(&self.quick),
+            match self.blocks.iter().any(|b| !b.pool.is_empty()) {
+                true => " pool",
+                false => "",
+            }
         );
         for g in self.groups() {
             let line: Vec<String> = g.iter().map(|x| x.to_string()).collect();
@@ -542,6 +579,7 @@ impl Brain {
         tape.x.resize_with(n + 1, Vec::new);
         tape.f.resize_with(n, Vec::new);
         tape.out.resize_with(n, Vec::new);
+        tape.pools.resize_with(n, Vec::new);
 
         // Forward, as `Brain::cells`, keeping everything.
         let (h, w) = self.start::<F, K>(scene, &summary, &mut tape.x[0]);
@@ -553,12 +591,18 @@ impl Brain {
             out.resize(h * w * c, 0.0);
             let (done, next) = tape.x.split_at_mut(b + 1);
             let (x, next) = (&done[b], &mut next[0]);
+            tape.pools[b].clear();
+            if !block.pool.is_empty() {
+                pooled(x, h, w, c, &mut tape.pools[b]);
+            }
+            block.bias::<F>(&tape.pools[b], &mut tape.bias);
             for (k, (f, out)) in f
                 .chunks_exact_mut(c)
                 .zip(out.chunks_exact_mut(c))
                 .enumerate()
             {
-                cell::<F, K>(block, x, k / w * stride + k % w * c, stride, f, out);
+                let at = k / w * stride + k % w * c;
+                cell::<F, K>(block, &tape.bias, x, at, stride, f, out);
             }
             next.clear();
             next.extend_from_slice(x);
@@ -567,23 +611,9 @@ impl Brain {
             }
         }
         let last = &tape.x[n];
-        let (mut sum, mut max) = (vec![0.0f32; c], vec![0.0f32; c]);
-        let mut top = vec![usize::MAX; c]; // where each maximum is
-        for r in 0..h {
-            for (j, cell) in last[row(r)].chunks_exact(c).enumerate() {
-                for k in 0..c {
-                    sum[k] += cell[k];
-                    if cell[k] > max[k] {
-                        max[k] = cell[k];
-                        top[k] = row(r).start + j * c + k;
-                    }
-                }
-            }
-        }
         tape.head.clear();
         tape.head.extend_from_slice(&summary);
-        tape.head.extend(sum.iter().map(|s| s / CELLS));
-        tape.head.extend_from_slice(&max);
+        pooled(last, h, w, c, &mut tape.head);
 
         // Back again.
         let quick = self
@@ -596,23 +626,13 @@ impl Brain {
         let d = &mut tape.d;
         d.clear();
         d.resize(last.len(), 0.0);
-        for r in 0..h {
-            for cell in d[row(r)].chunks_exact_mut(c) {
-                for k in 0..c {
-                    cell[k] = dmean[k] / CELLS;
-                }
-            }
-        }
-        for k in 0..c {
-            if top[k] != usize::MAX {
-                d[top[k]] += dmax[k];
-            }
-        }
+        unpool(last, (h, w), dmean, dmax, d);
         for b in (0..n).rev() {
             let (x, f, out) = (&tape.x[b], &tape.f[b], &tape.out[b]);
             let before = &mut tape.before;
             before.clear();
             before.extend_from_slice(d);
+            let mut all = [[0.0f32; LANE]; K];
             for k in 0..h * w {
                 let (r, j) = (k / w, k % w);
                 let at = r * stride + j * c;
@@ -625,10 +645,23 @@ impl Brain {
                     any |= out[i] > 0.0;
                 }
                 if any {
+                    add(1.0, dout.as_flattened(), all.as_flattened_mut());
                     let f = &f[k * c..(k + 1) * c];
                     let (block, g) = (&self.blocks[b], &mut grad.blocks[b]);
                     cell_back::<F, K>(block, x, at, stride, f, &dout, g, before);
                 }
+            }
+            let (pool, g) = (&self.blocks[b].pool, &mut grad.blocks[b].pool);
+            if !pool.is_empty() {
+                let all = all.as_flattened();
+                tape.back.clear();
+                for (i, &p) in tape.pools[b].iter().enumerate() {
+                    let at = i * c..(i + 1) * c;
+                    tape.back.push(dot(&pool[at.clone()], all));
+                    add(p, all, &mut g[at]);
+                }
+                let (dmean, dmax) = tape.back.split_at(c);
+                unpool(x, (h, w), dmean, dmax, before);
             }
             std::mem::swap(d, before);
         }
@@ -896,7 +929,12 @@ mod tests {
     #[test]
     fn gradients_match_finite_differences() {
         let mut rng = Rng::new(3);
-        let mut brain = Brain::random(16, 2, [8, 8, 8, 8], &mut rng);
+        let brain = Brain::random(16, 2, [8, 8, 8, 8], &mut rng);
+        gradients_match(brain.clone(), &mut rng);
+        gradients_match(brain.pooling(0.1, &mut rng), &mut rng);
+    }
+
+    fn gradients_match(mut brain: Brain, rng: &mut Rng) {
         let r = &games(&brain, 1, 0.0)[0];
         let l = lesson(r, 9, 30.0);
         let mut grad = brain.zeros();
@@ -942,7 +980,7 @@ mod tests {
     #[test]
     fn learns_the_games_it_is_shown() {
         let mut rng = Rng::new(5);
-        let brain = Brain::random(16, 1, [16, 8, 16, 8], &mut rng);
+        let brain = Brain::random(16, 1, [16, 8, 16, 8], &mut rng).pooling(0.1, &mut rng);
         let records = games(&brain, 6, 0.0);
         let mut pupil = Pupil::new(brain);
         let teach = |k: usize| {

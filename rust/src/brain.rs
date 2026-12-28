@@ -6,7 +6,9 @@
 //! starts as the sum of a learned vector for each channel set there, plus
 //! one for the summary numbers, so what matters about a cell can depend on
 //! the tiles to come. Residual blocks then let each cell look at its
-//! neighbours: a 3x3 filter per component, then a mix of the components.
+//! neighbours: a 3x3 filter per component, then a mix of the components;
+//! they may also see the mean and the maximum over all cells (`pool`), as
+//! what a spot is worth depends on the others.
 //! The mean and the maximum over the cells join the summary in a fully
 //! connected head.
 //!
@@ -48,11 +50,12 @@ fn lane(xs: &[f32], k: usize) -> &Lane {
 
 /// One cell of a block: filter its 3x3 neighbourhood (the top left
 /// neighbour is at `at` in `x`, whose rows are `stride` long), mix the
-/// components, and write what survives ReLU to `to`. The filtered values,
-/// which training needs, are left in `f`.
+/// components, add `b`, and write what survives ReLU to `to`. The filtered
+/// values, which training needs, are left in `f`.
 #[inline(always)]
 pub(crate) fn cell<const F: bool, const K: usize>(
     block: &Block,
+    b: &[f32],
     x: &[f32],
     at: usize,
     stride: usize,
@@ -63,7 +66,7 @@ pub(crate) fn cell<const F: bool, const K: usize>(
     if F {
         // SAFETY: fused paths only run on processors with AVX2 and FMA, and
         // the function checks the lengths it reads.
-        return unsafe { cell_avx2::<K>(block, x, at, stride, f, to) };
+        return unsafe { cell_avx2::<K>(block, b, x, at, stride, f, to) };
     }
     let c = K * LANE;
     f.fill(0.0);
@@ -74,7 +77,7 @@ pub(crate) fn cell<const F: bool, const K: usize>(
             f[n] += from[n] * by[n];
         }
     }
-    to.copy_from_slice(&block.b);
+    to.copy_from_slice(b);
     for (v, row) in f.iter().zip(block.mix.chunks_exact(c)) {
         for (t, m) in to.iter_mut().zip(row) {
             *t += v * m;
@@ -90,6 +93,7 @@ pub(crate) fn cell<const F: bool, const K: usize>(
 #[target_feature(enable = "avx2,fma")]
 unsafe fn cell_avx2<const K: usize>(
     block: &Block,
+    b: &[f32],
     x: &[f32],
     at: usize,
     stride: usize,
@@ -99,7 +103,7 @@ unsafe fn cell_avx2<const K: usize>(
     use std::arch::x86_64::*;
     let c = K * LANE;
     assert!(x.len() >= at + 2 * stride + 3 * c && to.len() == c && f.len() == c);
-    assert!(block.filter.len() == 9 * c && block.mix.len() == c * c && block.b.len() == c);
+    assert!(block.filter.len() == 9 * c && block.mix.len() == c * c && b.len() == c);
     let (x, by) = (x.as_ptr().add(at), block.filter.as_ptr());
     for k in 0..K {
         let mut sum = _mm256_setzero_ps();
@@ -111,7 +115,7 @@ unsafe fn cell_avx2<const K: usize>(
     }
     let mut out = [_mm256_setzero_ps(); K];
     for k in 0..K {
-        out[k] = _mm256_loadu_ps(block.b.as_ptr().add(k * LANE));
+        out[k] = _mm256_loadu_ps(b.as_ptr().add(k * LANE));
     }
     let m = block.mix.as_ptr();
     let f = f.as_ptr();
@@ -169,7 +173,8 @@ impl Mlp {
     }
 }
 
-/// A residual block: `x += relu(mix × filter(x) + b)`.
+/// A residual block: `x += relu(mix × filter(x) + b)`, or with `pool`
+/// `x += relu(mix × filter(x) + b + pool × (mean of x, maximum of x))`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Block {
     /// 9 × width: the 3x3 filters, neighbour by neighbour.
@@ -177,6 +182,42 @@ pub(crate) struct Block {
     /// width × width, grouped by input.
     pub(crate) mix: Vec<f32>,
     pub(crate) b: Vec<f32>,
+    /// 2 width × width, grouped by input; or empty.
+    pub(crate) pool: Vec<f32>,
+}
+
+impl Block {
+    /// What the block adds to every cell alike, given [`pooled`] cells.
+    #[inline(always)]
+    pub(crate) fn bias<const F: bool>(&self, pooled: &[f32], to: &mut Vec<f32>) {
+        to.clear();
+        to.extend_from_slice(&self.b);
+        for (&p, row) in pooled.iter().zip(self.pool.chunks_exact(self.b.len())) {
+            if p != 0.0 {
+                for (t, r) in to.iter_mut().zip(row) {
+                    *t = fma::<F>(p, *r, *t);
+                }
+            }
+        }
+    }
+}
+
+/// Add to `out` the sum over the `h` × `w` cells of `x` (with a border, `c`
+/// numbers a cell) divided by [`CELLS`], and then their maximum.
+#[inline(always)]
+pub(crate) fn pooled(x: &[f32], h: usize, w: usize, c: usize, out: &mut Vec<f32>) {
+    let (from, stride) = (out.len(), (w + 2) * c);
+    out.resize(from + 2 * c, 0.0);
+    let (sum, max) = out[from..].split_at_mut(c);
+    for r in 0..h {
+        for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact(c) {
+            for n in 0..c {
+                sum[n] += cell[n];
+                max[n] = max[n].max(cell[n]);
+            }
+        }
+    }
+    sum.iter_mut().for_each(|s| *s /= CELLS);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,7 +302,15 @@ impl Brain {
         buf: &mut Buffers,
     ) {
         let c = K * LANE;
-        let Buffers { x, z, f, head, .. } = buf;
+        let Buffers {
+            x,
+            z,
+            f,
+            head,
+            a,
+            b,
+            ..
+        } = buf;
         let (h, w) = self.start::<F, K>(scene, summary, x);
         let stride = (w + 2) * c;
         f.clear();
@@ -269,9 +318,14 @@ impl Brain {
         z.clear();
         z.resize(h * w * c, 0.0);
         for block in &self.blocks {
+            a.clear();
+            if !block.pool.is_empty() {
+                pooled(x, h, w, c, a);
+            }
+            block.bias::<F>(a, b);
             // Every cell's output is worked out before any is added.
             for (k, to) in z.chunks_exact_mut(c).enumerate() {
-                cell::<F, K>(block, x, k / w * stride + k % w * c, stride, f, to);
+                cell::<F, K>(block, b, x, k / w * stride + k % w * c, stride, f, to);
             }
             for r in 0..h {
                 let to = &mut x[(r + 1) * stride + c..][..w * c];
@@ -282,17 +336,7 @@ impl Brain {
         }
         head.clear();
         head.extend_from_slice(summary);
-        head.resize(FEATURES + 2 * c, 0.0);
-        let (sum, max) = head[FEATURES..].split_at_mut(c);
-        for r in 0..h {
-            for cell in x[(r + 1) * stride + c..][..w * c].chunks_exact(c) {
-                for n in 0..c {
-                    sum[n] += cell[n];
-                    max[n] = max[n].max(cell[n]);
-                }
-            }
-        }
-        sum.iter_mut().for_each(|s| *s /= CELLS);
+        pooled(x, h, w, c, head);
     }
 
     /// What every cell starts as, in rows of the frame's columns with a
@@ -352,15 +396,22 @@ impl Brain {
     }
 
     /// Weights as `Brain::to_text` writes them: a `brain` line with the width,
-    /// the number of blocks and the hidden sizes of the head and the quick
-    /// network, then one line per group of weights.
+    /// the number of blocks, the hidden sizes of the head and the quick
+    /// network, and `pool` if the blocks have one, then one line per group of
+    /// weights.
     pub fn from_text(text: &str) -> Option<Brain> {
         let mut lines = text.lines();
         let mut first = lines.next()?.split_whitespace();
         if first.next()? != "brain" {
             return None;
         }
-        let n: Vec<usize> = first.map(|s| s.parse().ok()).collect::<Option<_>>()?;
+        let mut words: Vec<&str> = first.collect();
+        let pool = words.last() == Some(&"pool");
+        words.truncate(words.len() - pool as usize);
+        let n: Vec<usize> = words
+            .iter()
+            .map(|s| s.parse().ok())
+            .collect::<Option<_>>()?;
         let &[width, blocks, h1, h2, q1, q2] = &n[..] else {
             return None;
         };
@@ -384,6 +435,10 @@ impl Brain {
                     filter: next(9 * width)?,
                     mix: next(width * width)?,
                     b: next(width)?,
+                    pool: match pool {
+                        true => next(2 * width * width)?,
+                        false => Vec::new(),
+                    },
                 })
             })
             .collect::<Option<_>>()?;
@@ -427,6 +482,7 @@ impl Brain {
                 filter: some(9 * width, 0.3),
                 mix: some(width * width, (1.0 / width as f32).sqrt()),
                 b: some(width, 0.1),
+                pool: Vec::new(),
             })
             .collect();
         let mut mlp = |sizes: &[usize]| {
@@ -451,6 +507,18 @@ impl Brain {
             head,
             quick,
         }
+    }
+}
+
+impl Brain {
+    /// The same, with blocks that see all cells pooled too: random weights of
+    /// about `scale` for that.
+    pub fn pooling(mut self, scale: f32, rng: &mut Rng) -> Brain {
+        for b in &mut self.blocks {
+            let n = 2 * self.width * self.width;
+            b.pool = (0..n).map(|_| scale * crate::learn::normal(rng)).collect();
+        }
+        self
     }
 }
 
