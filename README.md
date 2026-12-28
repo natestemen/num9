@@ -196,6 +196,18 @@ plays strategies on the same deals, so differences are measured on matched
 games: far more precisely than comparing separate averages. A SPEC is a
 strategy with optional settings, e.g. `monte_carlo:policy=keep_support`.
 
+Strong strategies take long to tell apart, as most of a score is the luck of
+the draws. Two things help:
+
+- `--luck brain:file=weights/brain-2172k.txt` takes that luck off the
+  scores: at each draw, a network's estimate with the tile that came, less
+  its average over all that could have. That is zero on average whatever the
+  network thinks, so the comparison stays fair, and the uncertainty falls by
+  a third or more; `top=3,samples=0` after the weights halves it.
+- `exam FILE SPEC...` asks strategies for one move in each of many saved
+  positions and compares with a deeper search, along with the time they take;
+  with `--games R` it also plays on from the moves they disagree about.
+
 How Monte Carlo spends its simulations matters as much as how many it
 runs. Spreading them evenly over four candidates (the old default) loses
 about 2 points a game to successive halving over eight, for about 1.7 times
