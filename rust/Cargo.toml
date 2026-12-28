@@ -81,3 +81,7 @@ path = "src/bin/teach.rs"
 [[bin]]
 name = "exam"
 path = "src/bin/exam.rs"
+
+[[bin]]
+name = "study"
+path = "src/bin/study.rs"

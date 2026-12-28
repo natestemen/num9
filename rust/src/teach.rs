@@ -190,6 +190,24 @@ impl Look {
         (mean, var)
     }
 
+    /// How many points less than the best move the one `brain` would choose
+    /// is worth, by what looking found.
+    pub fn lost(&self, brain: &Brain, buf: &mut Buffers) -> f64 {
+        let now = |n: usize| self.value as f32 * self.judged[n].0.layer as f32;
+        let (mut best, mut chosen) = (f32::MIN, (f32::MIN, 0.0));
+        for (n, &(_, later)) in self.judged.iter().enumerate() {
+            let (board, left) = self.position(n, 0);
+            let scene = Scene::new(&board, &left);
+            let ours = now(n) + brain.value(&scene, &scene.summary(), buf);
+            let worth = now(n) + later;
+            best = best.max(worth);
+            if ours > chosen.0 {
+                chosen = (ours, worth);
+            }
+        }
+        (best - chosen.1) as f64
+    }
+
     /// Bytes a look takes in a file.
     pub const BYTES: usize = 84 + 8 * JUDGED;
 
@@ -896,6 +914,20 @@ mod tests {
                     let points = v as f32 * m.layer as f32;
                     assert!((l.judged[n].1 + points - worth).abs() < 1e-3);
                 }
+                // The network's own choice, by what looking found.
+                let worth = |n: usize| v as f32 * l.judged[n].0.layer as f32 + l.judged[n].1;
+                let mut buf = Buffers::default();
+                let own = (0..l.judged.len()).map(|n| {
+                    let (there, left) = l.position(n, 0);
+                    let scene = Scene::new(&there, &left);
+                    let later = brain.value(&scene, &scene.summary(), &mut buf);
+                    later + v as f32 * l.judged[n].0.layer as f32
+                });
+                let own: Vec<f32> = own.collect();
+                let pick = (0..own.len()).fold(0, |a, n| if own[n] > own[a] { n } else { a });
+                let best = (0..own.len()).map(worth).fold(f32::MIN, f32::max);
+                let lost = l.lost(&brain, &mut buf);
+                assert!((lost - (best - worth(pick)) as f64).abs() < 1e-3);
             }
             // Never looking is plain play.
             let plain = Record::play(&mut thinker, seed, quick, 0.2);
