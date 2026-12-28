@@ -77,3 +77,7 @@ path = "src/bin/ceiling.rs"
 [[bin]]
 name = "teach"
 path = "src/bin/teach.rs"
+
+[[bin]]
+name = "exam"
+path = "src/bin/exam.rs"
