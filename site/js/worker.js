@@ -1,7 +1,6 @@
 // A web worker with its own copy of the engine, for work that would freeze
-// the page: hint rollouts, the engine playing a deal, the search for the
-// best play. Each request carries an id that its
-// replies repeat.
+// the page: judging moves by looking ahead, and the search for the best play.
+// Each request carries an id that its replies repeat.
 
 import { Engine } from "./engine.js";
 
@@ -9,14 +8,20 @@ let current = null;
 const ready = Engine.load((score, moves) => {
   postMessage({ id: current, type: "improved", score, moves });
 });
+// Get the network ready with an easy first question, so that the first real
+// one doesn't wait for it (or make this look like a slow computer).
+ready.then((engine) => engine.brainMoves(0, 1));
 
 const handlers = {
-  rollouts(e, m) {
+  moves(e, m) {
     e.load(m.pieces);
-    return { totals: e.rollouts(m.value, m.seed, m.n, m.candidates) };
+    return e.brainMoves(m.value, m.top);
   },
-  play(e, m) {
-    return e.play(m.tiles, m.seed);
+  replies(e, m) {
+    e.load(m.pieces);
+    const start = performance.now();
+    const worths = e.brainReplies(m.value, m.move, m.next, m.replies, m.finish);
+    return { worths, ms: performance.now() - start };
   },
   analyze(e, m) {
     // Stages of increasing depth, each reported as it ends.

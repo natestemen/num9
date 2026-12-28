@@ -5,8 +5,7 @@
 
 import { Game, TopView, geometry, levels, sameMove, score, cells } from "./game.js";
 import { BoardView, extent } from "./board.js";
-import { Hint } from "./hint.js";
-import { Background } from "./workers.js";
+import { EngineGame, Hint } from "./hint.js";
 import { Coach, GameAnalysis, plural } from "./coach.js";
 import { dealCode, link, parseDeal, said, share, squares } from "./share.js";
 import * as journal from "./journal.js";
@@ -15,7 +14,6 @@ import * as ui from "./ui.js";
 
 /// How many of the engine's top moves the player can browse.
 export const SUGGESTIONS = 3;
-const HINT_ROLLOUTS = 256;
 
 const randomSeed = () => (Math.random() * 2 ** 32) >>> 0;
 
@@ -30,7 +28,6 @@ export class PlayApp {
     this.s = ui.stage(section);
     this.view = new BoardView(this.s.canvas);
     this.heightMap = false;
-    this.background = new Background();
     this.wire();
     if (opts.replay) this.loadReplay(opts.replay);
     else this.newGame(opts.seed);
@@ -152,7 +149,7 @@ export class PlayApp {
 
   stopWork() {
     this.hint?.stop();
-    this.background.stop();
+    this.rival?.stop();
     this.stopCoach();
   }
 
@@ -185,7 +182,7 @@ export class PlayApp {
     }
     this.hint?.stop();
     this.hintsUsed = (this.hintsUsed ?? 0) + 1;
-    this.hint = new Hint(this.pool, this.game, yours, HINT_ROLLOUTS, () => this.render());
+    this.hint = new Hint(this.pool, this.game.pieces, this.game.current(), { yours, onUpdate: () => this.renderSoon() });
     this.suggestion = 0;
     this.showHint = true;
   }
@@ -228,7 +225,7 @@ export class PlayApp {
   afterPlace() {}
 
   /// The engine plays the same tiles, in the same order, to compare with.
-  async gameOver() {
+  gameOver() {
     const tiles = this.game.tiles;
     if (!this.replayName && this.journalId) {
       journal.save({
@@ -243,22 +240,15 @@ export class PlayApp {
     }
     if (!this.replayName) {
       // Grade every move, on the worker pool, while the engine plays below.
-      this.gameAnalysis = new GameAnalysis(this.pool, this.engine, tiles, this.game.pieces, () => this.renderSoon());
+      this.gameAnalysis = new GameAnalysis(this.pool, tiles, this.game.pieces, () => this.renderSoon());
     }
-    this.rival = { score: null };
-    try {
-      const played = await this.background.run({ type: "play", tiles, seed: this.seed });
-      this.rival = { score: played.score, moves: played.moves };
-      this.render();
-    } catch {
-      // Stopped (new game or undo).
-    }
+    this.rival = new EngineGame(this.pool, this.engine, tiles, () => this.renderSoon());
   }
 
   undo() {
     if (this.game.undo()) {
       this.undosUsed = (this.undosUsed ?? 0) + 1;
-      this.background.stop();
+      this.rival?.stop();
       this.stopCoach();
       this.rival = null;
       this.review = null;
@@ -1007,7 +997,7 @@ export class PlayApp {
       return out;
     }
     const ai = this.rival?.score;
-    if (ai == null) out += `<div>${ui.muted("The engine is playing these tiles…")}</div>`;
+    if (ai == null) out += `<div>${ui.muted(`The engine is playing these tiles… ${Math.round(this.rival.progress() * 100)}%`)}</div>`;
     else {
       const [verdict, color] =
         s > ai ? [`you won by ${s - ai}!`, theme.GOOD] : s === ai ? ["a tie!", theme.ACCENT] : [`it won by ${ai - s}`, theme.BAD];

@@ -1,7 +1,13 @@
 // The num9 engine (Rust, compiled to WebAssembly; see rust/web). Each
 // instance holds one board. Moves are {layer, i, j, rot}.
 
-const WASM = new URL("../num9.wasm", import.meta.url);
+/// A module using WebAssembly's vector instructions, which every browser
+/// since 2023 has (and which make the engine three times as fast).
+const VECTORS = Uint8Array.of(
+  ...[0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3],
+  ...[2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11],
+);
+const WASM = new URL(WebAssembly.validate(VECTORS) ? "../num9-simd.wasm" : "../num9.wasm", import.meta.url);
 
 export function decodeMoves(bytes) {
   const out = [];
@@ -102,21 +108,19 @@ export class Engine {
     return decodeMoves(this.output());
   }
 
-  hintCandidates(value, perLayer) {
-    this.x.hint_candidates(value, perLayer);
-    return decodeMoves(this.output());
+  /// The `top` likeliest moves for `value`, best first, and how many
+  /// different `ways` there are to place it.
+  brainMoves(value, top) {
+    const ways = this.x.brain_moves(value, top);
+    return { moves: decodeMoves(this.output()), ways };
   }
 
-  rollouts(value, seed, n, candidates) {
-    this.write(encodeMoves(candidates));
-    this.x.rollouts(value, seed >>> 0, n);
-    return Array.from(new Int32Array(this.output().buffer));
-  }
-
-  play(tiles, seed) {
-    this.write(Uint8Array.from(tiles));
-    const score = this.x.engine_play(seed >>> 0);
-    return { score, moves: decodeMoves(this.output()) };
+  /// The points expected after putting `value` at `m`, for each tile of
+  /// `next` that may follow it (see rust/web).
+  brainReplies(value, m, next, replies, finish) {
+    this.write(Uint8Array.from(next));
+    this.x.brain_replies(value, m.layer, m.i, m.j, m.rot, replies, finish);
+    return Array.from(new Float32Array(this.output().buffer));
   }
 
   analyze(tiles, level, perLayer, seed) {

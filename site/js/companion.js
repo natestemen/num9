@@ -1,7 +1,7 @@
 // Companion: play NMBR 9 at the table against the engine. Turn over a card,
 // tell the page its number, and the engine places that tile on its own board
-// here, so you both play the same deal. It decides as the hints do (Monte
-// Carlo rollouts over the cards still in the deck), never knowing what comes
+// here, so you both play the same deal. It thinks harder than the hints do
+// (looking two cards ahead when it's close), but never knows what comes
 // next. At the end, enter your score to see who won, and step through the
 // engine's play next to the best play the search can find for those cards.
 
@@ -14,7 +14,6 @@ import * as ui from "./ui.js";
 import { dealCode, link, said, share, squares } from "./share.js";
 
 const TILES = 20;
-const ROLLOUTS = 256;
 
 export class CompanionApp extends PlayApp {
   /// A new game: no cards turned over yet.
@@ -72,12 +71,14 @@ export class CompanionApp extends PlayApp {
     const g = this.game;
     g.tiles.push(v);
     g.refresh();
-    const hint = new Hint(this.pool, g, null, ROLLOUTS, () => {
-      if (this.thinking === hint && hint.finished()) this.commit();
-      else this.render();
+    const hint = new Hint(this.pool, g.pieces, v, {
+      deep: true,
+      onUpdate: () => {
+        if (this.thinking === hint && hint.finished()) this.commit();
+        else this.renderSoon();
+      },
     });
     this.thinking = hint;
-    if (hint.finished()) this.commit();
     this.render();
   }
 
@@ -109,7 +110,6 @@ export class CompanionApp extends PlayApp {
         this.game.refresh();
         this.view.centre(extent(this.game.pieces));
       }
-      this.background.stop();
       this.review = null;
       this.yourScore = null;
       this.lastMove = null;

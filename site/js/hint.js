@@ -1,58 +1,131 @@
-// The best move, from the engine's Monte Carlo rollouts (as in the terminal
-// game's hint.rs): each candidate move is played out many times with the
-// remaining tiles shuffled, and ranked by average final score. The work goes
-// out in chunks of rollouts to the worker pool, so results stream in.
+// The engine's thinking about one tile: where it's best put, and what the
+// moves are worth. A trained network (rust/src/brain.rs) picks out the likely
+// moves, and each is judged by looking ahead: at every tile that may come
+// next, and the best reply to it. The last tiles are looked at right to the
+// end of the game, and the engine's own games also look a second tile ahead
+// when moves are close. The looking is shared out among the worker pool.
 
-import { samePlacement, sameMove } from "./game.js";
+import { samePlacement, score } from "./game.js";
 
-const CHUNK = 8;
-/// Candidate moves kept per level (more than the engine plays with, so
-/// there are several options to compare).
-const PER_LAYER = 6;
+/// Moves looked ahead from, and replies looked ahead from in their turn.
+const TOP = 5;
+const REPLIES = 4;
+/// With this many tiles to come or fewer, look on to the end of the game.
+const FINISH = 4;
+/// Look a second tile ahead after moves within this many points of the best.
+const MARGIN = 1;
+/// Skip looking further when that would take longer than this (ms), as it
+/// may on a phone.
+const PATIENCE = 5000;
+/// Differences in worth smaller than this are only rounding.
+const ROUNDING = 1e-4;
+
+const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+
+/// About how many positions are looked at to judge one reply, with `n` tiles
+/// to come after it: right to the end, or a tile ahead. The last tile's
+/// points are known without the network, so those looks are quick.
+function looks(n, toEnd) {
+  if (n < 2) return 0.2;
+  return 1 + REPLIES * Math.min(n, 10) * (toEnd ? looks(n - 1, true) : 1);
+}
 
 export class Hint {
-  /// Search for the best place for the current tile of `game`, also rating
-  /// the player's move `yours` if given; `onUpdate` hears each chunk.
-  constructor(pool, game, yours, rollouts, onUpdate) {
-    this.placed = game.placed();
-    this.value = game.current();
+  /// Think about where to put `value` on `pieces`, also rating the player's
+  /// (legal) move `yours` if given. With `deep`, think as hard as the engine
+  /// does in its own games. `onUpdate` hears of progress; `done` resolves at
+  /// the end (never, if stopped).
+  constructor(pool, pieces, value, { yours = null, deep = false, onUpdate = () => {} } = {}) {
+    this.pool = pool;
+    this.pieces = [...pieces];
+    this.placed = pieces.length;
+    this.value = value;
     this.askedAt = yours;
-    // The engine's board is shared by every screen: make it this game's.
-    game.engine.load(game.pieces);
-    const picks = game.engine.hintCandidates(this.value, PER_LAYER);
+    this.onUpdate = onUpdate;
+    this.left = Array(10).fill(2);
+    for (const v of [value, ...pieces.map((p) => p.value)]) this.left[v]--;
+    this.toCome = sum(this.left);
+    this.base = score(pieces);
+    // The moves considered, what each is worth (once known), and whether it
+    // was looked at further than the others.
+    this.candidates = [];
+    this.worths = null;
+    this.further = [];
     this.yours = null;
+    this.over = false;
+    const more = this.toCome >= 2 && (deep || this.toCome <= FINISH);
+    this.stage = { at: 0, of: more ? 2 : 1, done: 0, jobs: 1 };
+    this.done = this.think(yours, deep).catch((e) => console.error(e));
+  }
+
+  async think(yours, deep) {
+    const [first] = await this.ask([{ type: "moves", top: TOP }]);
+    this.candidates = first.moves;
+    this.ways = first.ways;
     if (yours) {
-      const k = picks.findIndex((m) => samePlacement(this.value, m, yours));
-      if (k >= 0) this.yours = k;
-      else if (game.legalList.some((m) => sameMove(m, yours))) {
-        picks.push(yours);
-        this.yours = picks.length - 1;
+      const { layer, i, j, rot } = yours;
+      this.yours = this.candidates.findIndex((m) => samePlacement(this.value, m, yours));
+      if (this.yours < 0) this.yours = this.candidates.push({ layer, i, j, rot }) - 1;
+    }
+    if (!this.forced()) {
+      // Every move, one tile ahead.
+      const all = this.candidates.map((_, k) => k);
+      const { worths, ms } = await this.look(all, 10, 0, 0);
+      this.worths = worths;
+      const toEnd = this.toCome <= FINISH;
+      const best = Math.max(...worths);
+      const picks = toEnd ? all : all.filter((k) => worths[k] >= best - MARGIN);
+      const time = (ms / this.pool.size) * (picks.length / all.length) * looks(this.toCome - 1, toEnd);
+      if (this.stage.of > 1 && picks.length > 1 && time < PATIENCE) {
+        this.stage = { ...this.stage, at: 1, done: 0 };
+        this.onUpdate();
+        // The heavy looks go out one next tile at a time.
+        const { worths: better } = await this.look(picks, 1, REPLIES, toEnd ? FINISH : 0);
+        picks.forEach((k, n) => {
+          this.worths[k] = better[n];
+          this.further[k] = true;
+        });
       }
     }
-    this.candidates = picks;
-    this.totals = picks.map(() => 0);
-    this.done = 0;
-    const chunks = Math.max(1, Math.ceil(rollouts / CHUNK));
-    this.target = chunks * CHUNK;
-    if (picks.length <= 1) {
-      // Nothing to compare: no need to simulate.
-      this.done = this.target;
-      this.forcedOnly = true;
-      return;
-    }
-    const jobs = Array.from({ length: chunks }, (_, c) => ({
-      type: "rollouts",
-      pieces: game.pieces,
-      value: this.value,
-      seed: c,
-      n: CHUNK,
-      candidates: picks,
-    }));
-    this.cancel = pool.submit(jobs, (reply) => {
-      if (reply.type !== "done") return;
-      reply.totals.forEach((t, k) => (this.totals[k] += t));
-      this.done += CHUNK;
-      onUpdate();
+    this.over = true;
+    this.onUpdate();
+  }
+
+  /// What the candidates `picks` are worth (points now and later), looking at
+  /// up to `size` of the tiles that may come next in one job, and the work it
+  /// took (ms).
+  async look(picks, size, replies, finish) {
+    const next = this.left.flatMap((n, v) => (n > 0 ? [v] : []));
+    const worths = picks.map((k) => this.value * this.candidates[k].layer);
+    const jobs = [];
+    picks.forEach((k, n) => {
+      for (let i = 0; i < next.length; i += size) {
+        jobs.push({ type: "replies", n, move: this.candidates[k], next: next.slice(i, i + size), replies, finish });
+      }
+    });
+    const results = await this.ask(jobs);
+    results.forEach((result, r) => {
+      const { n, next } = jobs[r];
+      next.forEach((v, i) => (worths[n] += (result.worths[i] * this.left[v]) / this.toCome));
+    });
+    return { worths, ms: sum(results.map((r) => r.ms)) };
+  }
+
+  /// Send jobs about this position to the pool; resolves to their replies.
+  async ask(jobs) {
+    if (!jobs.length) return [];
+    this.stage.done = 0;
+    this.stage.jobs = jobs.length;
+    const replies = Array(jobs.length);
+    return new Promise((resolve, reject) => {
+      const msgs = jobs.map((job, k) => ({ pieces: this.pieces, value: this.value, ...job, k }));
+      this.cancel = this.pool.submit(msgs, (reply, { k }) => {
+        if (reply.type !== "done") return reject(new Error(reply.message));
+        replies[k] = reply;
+        this.stage.done++;
+        if (this.stage.done === jobs.length) resolve(replies);
+        else this.onUpdate();
+      });
     });
   }
 
@@ -61,38 +134,88 @@ export class Hint {
   }
 
   finished() {
-    return this.done >= this.target;
+    return this.over;
   }
 
   progress() {
-    return Math.min(1, this.done / this.target);
+    const { at, of, done, jobs } = this.stage;
+    if (this.over) return 1;
+    // Nothing to show for the moment it takes to find the likely moves.
+    return this.candidates.length ? (at + done / jobs) / of : 0;
   }
 
   /// Whether there is only one way to place the tile.
   forced() {
-    return this.candidates.length <= 1;
+    return this.ways <= 1;
+  }
+
+  /// The final score expected after candidate `k` (NaN if unknown).
+  expected(k) {
+    return this.worths ? this.base + this.worths[k] : NaN;
   }
 
   rated(k) {
-    const expected = this.forcedOnly ? NaN : this.totals[k] / Math.max(1, this.done);
-    return { move: this.candidates[k], expected };
+    return { move: this.candidates[k], expected: this.expected(k) };
+  }
+
+  /// Whether candidate `a` is better than `b`: moves looked at further, which
+  /// were the best before that, come first.
+  better(a, b) {
+    const [fa, fb] = [!!this.further[a], !!this.further[b]];
+    return fa === fb ? this.worths[a] > this.worths[b] + ROUNDING : fa;
   }
 
   /// Candidates, best first (empty until results arrive).
   ranking() {
-    if (this.done === 0) return [];
-    if (this.forcedOnly) return this.candidates.map((_, k) => this.rated(k));
+    if (!this.worths) return this.over ? this.candidates.map((_, k) => this.rated(k)) : [];
     return this.candidates
       .map((_, k) => k)
-      .sort((a, b) => this.totals[b] - this.totals[a] || a - b)
+      .sort((a, b) => (this.better(a, b) ? -1 : this.better(b, a) ? 1 : a - b))
       .map((k) => this.rated(k));
   }
 
   /// The player's move with its rank (1 = best), once there are results.
   yoursRated() {
     const k = this.yours;
-    if (k == null || this.done === 0 || this.forcedOnly) return null;
-    const rank = 1 + this.totals.filter((t) => t > this.totals[k]).length;
+    if (k == null || !this.worths) return null;
+    const rank = 1 + this.candidates.filter((_, o) => this.better(o, k)).length;
     return { rank, ...this.rated(k) };
+  }
+}
+
+/// The engine playing a whole deal, at its best. Like the player it decides
+/// on each tile without knowing the next.
+export class EngineGame {
+  /// `onUpdate` hears of every tile placed.
+  constructor(pool, engine, tiles, onUpdate) {
+    this.pieces = [{ value: tiles[0], ...engine.centerMove() }];
+    this.tiles = tiles;
+    /// Its score and moves, once it has finished.
+    this.score = null;
+    this.moves = null;
+    this.play(pool, onUpdate);
+  }
+
+  async play(pool, onUpdate) {
+    for (const value of this.tiles.slice(1)) {
+      this.hint = new Hint(pool, this.pieces, value, { deep: true });
+      await this.hint.done;
+      if (this.stopped) return;
+      this.pieces.push({ value, ...this.hint.ranking()[0].move });
+      onUpdate();
+    }
+    this.score = score(this.pieces);
+    this.moves = this.pieces;
+    onUpdate();
+  }
+
+  /// How much of the game has been played, from 0 to 1.
+  progress() {
+    return this.pieces.length / this.tiles.length;
+  }
+
+  stop() {
+    this.stopped = true;
+    this.hint?.stop();
   }
 }

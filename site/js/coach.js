@@ -1,10 +1,9 @@
 // Coaching after a game, in the spirit of a chess engine's game review.
 //
 // Every decision the player made is checked again: at the position before
-// it, the engine plays the rest of the game out from each candidate move,
-// the player's own included (the same Monte Carlo rollouts as the hints),
-// and the player's move is judged by the expected final points it gave away
-// compared with the engine's own pick. That loss plays the part of a chess
+// it, the engine looks ahead from the likely moves and the player's own (as
+// it does for the hints), and the player's move is judged by the expected
+// final points it gave away compared with the engine's own pick. That loss plays the part of a chess
 // engine's centipawn loss: it grades each move (engine's pick, excellent, good,
 // inaccuracy, mistake, blunder), gives the game an accuracy, draws an
 // evaluation graph, and points at the moments that mattered. Each moment
@@ -17,10 +16,6 @@ import { extent } from "./board.js";
 import { Hint } from "./hint.js";
 import * as theme from "./theme.js";
 import * as ui from "./ui.js";
-
-const CHUNK = 8;
-const ROLLOUTS = 256;
-const PER_LAYER = 6;
 
 /// Grades by expected points lost, as chess grades by centipawns.
 export const GRADES = [
@@ -56,92 +51,67 @@ function edgesTouching(pieces, value, move) {
 }
 
 /// The engine's verdict on every move of a finished game, filling in as the
-/// rollouts come back from the worker pool.
+/// answers come back from the worker pool.
 export class GameAnalysis {
-  constructor(pool, engine, tiles, pieces, onUpdate) {
+  constructor(pool, tiles, pieces, onUpdate) {
     this.tiles = tiles;
     this.pieces = pieces.map((p) => ({ ...p }));
-    this.positions = [];
-    const jobs = [];
     // Move k places tile k on the first k tiles (the first goes in the middle).
-    for (let k = 1; k < pieces.length; k++) {
-      const before = this.pieces.slice(0, k);
-      const value = tiles[k];
-      engine.load(before);
-      const candidates = engine.hintCandidates(value, PER_LAYER);
-      const yours = this.pieces[k];
-      let mine = candidates.findIndex((m) => samePlacement(value, m, yours));
-      if (mine < 0) {
-        candidates.push({ layer: yours.layer, i: yours.i, j: yours.j, rot: yours.rot });
-        mine = candidates.length - 1;
-      }
-      const pos = { k, value, candidates, mine, totals: candidates.map(() => 0), done: 0, target: ROLLOUTS };
-      if (candidates.length <= 1) pos.done = pos.target;
-      else {
-        for (let c = 0; c < ROLLOUTS / CHUNK; c++) {
-          jobs.push({ type: "rollouts", pieces: before, value, seed: c, n: CHUNK, candidates, k });
-        }
-      }
-      this.positions.push(pos);
-    }
-    engine.load(this.pieces);
-    this.cancel = pool.submit(jobs, (reply, job) => {
-      if (reply.type !== "done") return;
-      const pos = this.positions[job.k - 1];
-      reply.totals.forEach((t, c) => (pos.totals[c] += t));
-      pos.done += CHUNK;
-      this.cached = null;
-      onUpdate();
+    this.positions = this.pieces.slice(1).map((yours, p) => {
+      const before = this.pieces.slice(0, p + 1);
+      const update = () => {
+        this.cached = null;
+        onUpdate();
+      };
+      return new Hint(pool, before, tiles[p + 1], { yours, onUpdate: update });
     });
   }
 
   stop() {
-    this.cancel?.();
+    for (const p of this.positions) p.stop();
   }
 
   progress() {
-    const done = this.positions.reduce((s, p) => s + p.done, 0);
-    return done / (this.positions.length * ROLLOUTS);
+    return this.positions.reduce((s, p) => s + p.progress(), 0) / this.positions.length;
   }
 
   finished() {
-    return this.positions.every((p) => p.done >= p.target);
+    return this.positions.every((p) => p.finished());
   }
 
-  /// The verdict on move k (1 = the second tile), once its rollouts are in:
+  /// The verdict on move k (1 = the second tile), once it has been judged:
   /// {k, value, yours, best, eYours, eBest, loss, rank, grade, ...}.
   move(k) {
     const pos = this.positions[k - 1];
-    if (!pos || pos.done < pos.target) return null;
+    if (!pos?.finished()) return null;
     const yours = this.pieces[k];
     const before = this.pieces.slice(0, k);
     const remaining = this.tiles.slice(k + 1);
-    if (pos.candidates.length <= 1) {
+    if (pos.forced()) {
       return { k, value: pos.value, yours, best: yours, eYours: null, eBest: null, loss: 0, rank: 1, grade: FORCED, before, remaining };
     }
-    const e = pos.totals.map((t) => t / pos.done);
-    const bestIdx = e.indexOf(Math.max(...e));
-    const loss = Math.max(0, e[bestIdx] - e[pos.mine]);
-    const rank = 1 + e.filter((x) => x > e[pos.mine] + 1e-9).length;
+    const best = pos.ranking()[0];
+    const { rank, expected } = pos.yoursRated();
+    const loss = Math.max(0, best.expected - expected);
     return {
       k,
       value: pos.value,
       yours,
-      best: pos.candidates[bestIdx],
-      eYours: e[pos.mine],
-      eBest: e[bestIdx],
+      best: best.move,
+      eYours: expected,
+      eBest: best.expected,
       loss,
       rank,
       grade: rank === 1 ? GRADES[0] : grade(Math.max(loss, 0.051)),
       before,
       remaining,
       edgesYours: edgesTouching(before, pos.value, yours),
-      edgesBest: edgesTouching(before, pos.value, pos.candidates[bestIdx]),
+      edgesBest: edgesTouching(before, pos.value, best.move),
     };
   }
 
   moves() {
-    return this.positions.map((p) => this.move(p.k)).filter(Boolean);
+    return this.positions.map((_, p) => this.move(p + 1)).filter(Boolean);
   }
 
   /// The whole game: accuracy, grades, phases, lessons and luck.
@@ -391,8 +361,8 @@ export class Coach {
     return this.app.onPlayKey(e, null);
   }
 
-  /// Judge the move the player just tried, with the same rollouts as the
-  /// analysis (so the numbers compare).
+  /// Judge the move the player just tried, the same way as the analysis (so
+  /// the numbers compare).
   tryMove() {
     const pr = this.practice;
     if (!pr || pr.checking) return;
@@ -416,12 +386,14 @@ export class Coach {
       this.app.render();
     };
     if (known >= 0) {
-      finish(pos.totals[known] / pos.done);
+      finish(pos.expected(known));
       return;
     }
-    pr.checking = new Hint(this.app.pool, pr.game, p.move, ROLLOUTS, () => {
-      if (pr.checking?.finished()) finish(pr.checking.yoursRated().expected);
-      else this.app.render();
+    pr.checking = new Hint(this.app.pool, pr.game.pieces, m.value, {
+      yours: p.move,
+      onUpdate: () => {
+        if (pr.checking.finished()) finish(pr.checking.yoursRated().expected);
+      },
     });
     this.app.say("Checking your move…");
   }
@@ -499,11 +471,11 @@ export class Coach {
     out += ui.box(
       "Moves",
       `<div class="movelist">${a.positions
-        .map((p) => {
-          const mv = a.move(p.k);
-          const g = mv?.grade;
-          const on = p.k === this.step ? " on" : "";
-          return `<button class="mv${on}" data-step="${p.k}"><small>${p.k + 1}</small> <b style="color:${theme.valueCss(a.tiles[p.k])}">${a.tiles[p.k]}</b>${g ? ui.span(g.mark || "·", `color:${g.color}`) : ""}</button>`;
+        .map((_, p) => {
+          const k = p + 1;
+          const g = a.move(k)?.grade;
+          const on = k === this.step ? " on" : "";
+          return `<button class="mv${on}" data-step="${k}"><small>${k + 1}</small> <b style="color:${theme.valueCss(a.tiles[k])}">${a.tiles[k]}</b>${g ? ui.span(g.mark || "·", `color:${g.color}`) : ""}</button>`;
         })
         .join("")}</div>`,
     );
@@ -607,7 +579,7 @@ function gauge(fraction) {
 /// engine's pick (cyan) and of yours (white), with the gap between them
 /// shaded and each move's dot coloured by its grade. Click to jump.
 function graph(a, step) {
-  const moves = a.positions.map((p) => a.move(p.k));
+  const moves = a.positions.map((_, p) => a.move(p + 1));
   const vals = moves.flatMap((m) => (m?.eBest != null ? [m.eBest, m.eYours] : []));
   if (vals.length < 2) return ui.muted("Analysing…");
   const W = 300;

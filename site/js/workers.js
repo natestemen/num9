@@ -1,46 +1,11 @@
-// Running engine work off the page: a pool of workers for hints (many small
-// independent jobs), and single workers for long jobs that are simply
-// thrown away when no longer wanted.
+// Running engine work off the page: a pool of workers for all the engine's
+// thinking, as many small independent jobs.
 
 const WORKER = new URL("./worker.js", import.meta.url);
 let nextId = 1;
 
 function spawn() {
   return new Worker(WORKER, { type: "module" });
-}
-
-/// One worker running one long job at a time (with progress messages).
-export class Background {
-  constructor() {
-    this.worker = null;
-  }
-
-  /// Run `msg`; `onMessage(reply)` hears every reply, including the final
-  /// one (type "done"). Returns a promise of the final reply.
-  run(msg, onMessage = () => {}) {
-    this.worker ??= spawn();
-    const id = nextId++;
-    this.id = id;
-    return new Promise((resolve, reject) => {
-      const listen = ({ data }) => {
-        if (data.id !== id) return;
-        if (data.type === "error") reject(new Error(data.message));
-        onMessage(data);
-        if (data.type === "done" || data.type === "error") {
-          this.worker?.removeEventListener("message", listen);
-          resolve(data);
-        }
-      };
-      this.worker.addEventListener("message", listen);
-      this.worker.postMessage({ ...msg, id });
-    });
-  }
-
-  /// Abandon whatever is running (the worker is replaced on next use).
-  stop() {
-    this.worker?.terminate();
-    this.worker = null;
-  }
 }
 
 /// Workers sharing a queue of short jobs.
@@ -59,6 +24,10 @@ export class Pool {
         this.pump();
       };
     }
+  }
+
+  get size() {
+    return this.workers.length;
   }
 
   static default() {

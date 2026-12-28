@@ -13,13 +13,19 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 
+use num9_core::brain::{Brain, Search, Thinker};
 use num9_core::exact::{self, Memo};
-use num9_core::game::play_tiles;
+use num9_core::learn::left_after as left_to_come;
 use num9_core::piece::shape;
-use num9_core::rollout::{candidate_moves, rollout_totals, MonteCarlo};
+use num9_core::sight::half_turn;
 use num9_core::solver::Nested;
-use num9_core::{Board, Move, Rng, Strategy};
+use num9_core::{Board, Move, Rng};
+
+/// The trained network that chooses the engine's moves.
+const WEIGHTS: &str = include_str!("../../../weights/brain-2172k.txt");
+static BRAIN: OnceLock<Brain> = OnceLock::new();
 
 thread_local! {
     static BOARD: RefCell<Board> = RefCell::new(Board::new());
@@ -27,6 +33,11 @@ thread_local! {
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The exact solver for a puzzle: its deck and what it has solved.
     static EXACT: RefCell<Option<([u8; 10], Memo)>> = const { RefCell::new(None) };
+    /// The network at work. Its weights are read on first use, so the page,
+    /// which leaves the thinking to its workers, never does.
+    static THINKER: RefCell<Thinker<'static>> = RefCell::new(Thinker::new(
+        BRAIN.get_or_init(|| Brain::from_text(WEIGHTS).expect("good weights")),
+    ));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -171,50 +182,57 @@ pub extern "C" fn valid_moves(value: u8) -> usize {
     output(encode(&moves)) / 4
 }
 
-/// The moves worth simulating for a hint (see `candidate_moves`).
+/// The `top` moves for `value` that the network likes best, best first (in
+/// the output); returns how many different ways there are to place it.
 #[no_mangle]
-pub extern "C" fn hint_candidates(value: u8, per_layer: usize) -> usize {
-    let picks = BOARD.with(|b| {
+pub extern "C" fn brain_moves(value: u8, top: usize) -> usize {
+    BOARD.with(|b| {
         let b = b.borrow();
-        let moves = b.find_valid_moves(value);
-        candidate_moves(&b, value, &moves, per_layer)
-            .into_iter()
-            .map(|k| moves[k])
-            .collect::<Vec<_>>()
-    });
-    output(encode(&picks)) / 4
+        let left = left_to_come(&b, value);
+        let keep = Search::default().keep;
+        let rated = THINKER.with(|t| t.borrow_mut().rate(&b, value, &left, keep));
+        let picks: Vec<Move> = rated.iter().take(top).map(|r| r.0).collect();
+        output(encode(&picks));
+        let same = |m: &&Move| m.rot < 2 || !half_turn(value);
+        b.find_valid_moves(value).iter().filter(same).count()
+    })
 }
 
-/// Total final score over `rollouts` simulated games for each candidate
-/// move in the input, as little-endian i32s (see `rollout_totals`).
+/// The points expected after putting `value` at a move, for each tile that
+/// may come next (the input), as little-endian f32s: those of the best reply.
+/// With `finish` tiles to come or fewer the reply is found by looking on to
+/// the end of the game, otherwise by looking a tile further ahead from the
+/// `replies` likeliest, or if that is 0 by the network alone (see
+/// `Thinker::reply`).
 #[no_mangle]
-pub extern "C" fn rollouts(value: u8, seed: u32, rollouts: usize) -> usize {
-    let candidates = decode(&input());
-    let mc = MonteCarlo {
-        rollouts,
-        seed: seed as u64,
-        ..MonteCarlo::default()
+pub extern "C" fn brain_replies(
+    value: u8,
+    layer: u8,
+    i: u8,
+    j: u8,
+    rot: u8,
+    replies: usize,
+    finish: usize,
+) -> usize {
+    let mv = Move::new(layer as usize, i as usize, j as usize, rot as usize);
+    let search = Search {
+        top2: replies,
+        finish,
+        ..Search::default()
     };
-    let picks: Vec<usize> = (0..candidates.len()).collect();
-    let totals = BOARD.with(|b| rollout_totals(&b.borrow(), value, &candidates, &picks, &mc));
-    output(
-        totals
-            .iter()
-            .flat_map(|&t| (t as i32).to_le_bytes())
-            .collect(),
-    )
-}
-
-/// The engine (Monte Carlo) playing the tiles in the input, in order;
-/// returns its score, with its moves in the output.
-#[no_mangle]
-pub extern "C" fn engine_play(seed: u32) -> i32 {
-    let tiles = input();
-    let ai = Strategy::MonteCarlo(MonteCarlo::default());
-    let board = play_tiles(&ai, &tiles, &mut Rng::new(seed as u64));
-    let moves: Vec<Move> = board.pieces().iter().map(|p| p.mv).collect();
-    output(encode(&moves));
-    board.score() as i32
+    let worths = BOARD.with(|b| {
+        let mut b = b.borrow_mut();
+        THINKER.with(|t| {
+            let mut t = t.borrow_mut();
+            // Every tile is looked at, none drawn, so chance plays no part.
+            let mut rng = Rng::new(0);
+            input()
+                .iter()
+                .map(|&next| t.reply(&mut b, value, mv, next, search, &mut rng))
+                .collect::<Vec<f32>>()
+        })
+    });
+    output(worths.iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
 /// Search for the best play of the tiles in the input (nested Monte Carlo
@@ -339,22 +357,84 @@ mod tests {
         write(&pieces);
         assert_eq!(board_load(), 1);
         assert_eq!(BOARD.with(|b| b.borrow().pieces().len()), 2);
-        // Hint candidates and their rollouts.
-        let k = hint_candidates(3, 4);
-        write(&out());
-        let totals = rollouts(3, 0, 4);
-        assert_eq!(totals, k * 4);
         board_undo();
         assert_eq!(BOARD.with(|b| b.borrow().pieces().len()), 1);
     }
 
+    /// The moves for `value`, best first, with their worth, put together as
+    /// the site does (site/js/hint.js) from what the network likes and the
+    /// replies to it.
+    fn think(value: u8, top: usize, replies: usize, finish: usize) -> Vec<(Move, f32)> {
+        let left = BOARD.with(|b| left_to_come(&b.borrow(), value));
+        let to_come: u8 = left.iter().sum();
+        let next: Vec<u8> = (0..10).filter(|&v| left[v as usize] > 0).collect();
+        brain_moves(value, top);
+        let mut rated: Vec<(Move, f32)> = decode(&out())
+            .into_iter()
+            .map(|m| {
+                write(&next);
+                let (l, i, j, rot) = (m.layer as u8, m.i as u8, m.j as u8, m.rot as u8);
+                let n = brain_replies(value, l, i, j, rot, replies, finish);
+                assert_eq!(n, 4 * next.len());
+                let later: f32 = next
+                    .iter()
+                    .zip(out().chunks_exact(4))
+                    .map(|(&v, w)| {
+                        let worth = f32::from_le_bytes(w.try_into().unwrap());
+                        worth * left[v as usize] as f32 / to_come as f32
+                    })
+                    .sum();
+                (m, value as f32 * m.layer as f32 + later)
+            })
+            .collect();
+        rated.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rated
+    }
+
     #[test]
-    fn engine_and_analysis_play_legal_games() {
+    fn thinking_in_parts_agrees_with_thinking_at_once() {
         let tiles = num9_core::game::shuffled_tiles(&mut Rng::new(1));
-        write(&tiles);
-        let score = engine_play(1);
-        let moves = decode(&out());
-        assert_eq!(num9_core::solver::verify(&tiles, &moves), Ok(score as i64));
+        let brain = Brain::from_text(WEIGHTS).unwrap();
+        let mut thinker = Thinker::new(&brain);
+        board_reset();
+        for (k, &v) in tiles.iter().enumerate() {
+            let mut board = BOARD.with(|b| b.borrow().clone());
+            let mut best = None;
+            // One tile ahead, two (now and then), and to the end.
+            for (replies, finish) in [(0, 0), (2, 0), (2, 3)] {
+                if replies > 0 && k % 5 != 3 && k < 16 {
+                    continue;
+                }
+                let search = Search {
+                    top: 3,
+                    top2: replies,
+                    finish,
+                    ..Search::default()
+                };
+                let whole = thinker.consider(&mut board, v, search, &mut Rng::new(0));
+                let parts = think(v, 3, replies, finish);
+                assert!(brain_moves(v, 3) >= parts.len());
+                // A move there's no choice about isn't looked into, and next
+                // to the end `consider` says more than it was asked.
+                if whole.len() > 1 {
+                    for (a, b) in whole.iter().zip(&parts) {
+                        assert!((a.1 - b.1).abs() < 1e-3, "{k}: {whole:?} {parts:?}");
+                    }
+                }
+                best = Some(parts[0].0);
+            }
+            let m = best.unwrap();
+            assert_eq!(
+                board_place(v, m.layer as u8, m.i as u8, m.j as u8, m.rot as u8),
+                1
+            );
+        }
+        assert!(board_score() > 60);
+    }
+
+    #[test]
+    fn analysis_plays_legal_games() {
+        let tiles = num9_core::game::shuffled_tiles(&mut Rng::new(1));
         write(&tiles);
         let score = analyze(1, 2, 0);
         let moves = decode(&out());
