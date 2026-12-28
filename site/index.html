@@ -72,19 +72,30 @@
 
           <h2>Hints</h2>
           <p>
-            Ask for a hint and the engine plays the rest of the game out hundreds of times from each candidate placement,
-            with the tiles still to come shuffled each time (Monte Carlo rollouts), then ranks the candidates by their average final
-            score. After a game it plays the same tiles itself, in the same order and knowing no more than you did, and you can step
-            through its game next to your own. It's a strong heuristic, not perfect play: it can be beaten.
+            Ask for a hint and the engine picks out the likely placements, then looks ahead from each: at every tile that could
+            come next, and the best reply to it. What a position is worth is judged by a small neural network that learned from
+            about two million games the engine played by itself. The last few tiles are worked out right to the end of the game.
+          </p>
+          <p>
+            After a game it plays the same tiles itself, in the same order and knowing no more than you did, and you can step
+            through its game next to your own. There, and at the table in the <a href="#companion">Companion</a>, it thinks harder,
+            looking two tiles ahead when moves are close, and averages about 100 points a game (less on a slow device, where it
+            skips the longest looks). It isn't perfect play: it can be beaten.
           </p>
 
           <h2>Game analysis</h2>
           <p>
-            After a game the engine goes back over every move, the way a chess engine reviews a game. It plays the rest of the game
-            out from the position before each move, from your move and from the alternatives, and grades yours by the expected
+            After a game the engine goes back over every move, the way a chess engine reviews a game. It looks ahead from your
+            move and from the alternatives, as it does for a hint, and grades yours by the expected
             final points it gave away next to the engine's own pick: engine's pick, excellent, good, inaccuracy (?!), mistake (?) or blunder (??). That gives an accuracy
             for the game and for its opening, middle and end; a graph of the expected final score; a reason for each slip in words;
             the lessons that cost the most; and a way to retry any move to find a better one.
+          </p>
+
+          <h2>Your games</h2>
+          <p>
+            Every game you finish is recorded in this browser, and nowhere else. Press <kbd>k</kbd> after a game (or tap "copy all my
+            games") to copy them all as text.
           </p>
 
           <h2>The highest possible score</h2>
@@ -154,6 +165,7 @@
             <dt>touch</dt><dd>tap to move the tile there, drag to slide it, tap the tile (or Place) to place it, pinch to zoom</dd>
             <dt>a</dt><dd>after a game: go through it move by move with the engine's verdict on each (m jumps to the next mistake, r retries a move)</dd>
             <dt>b</dt><dd>after a game: step through your game next to the engine's (tab switches)</dd>
+            <dt>k</dt><dd>after a game: copy every game you've finished in this browser, as text</dd>
             <dt>n</dt><dd>new game</dd>
             <dt>l</dt><dd>share: a link to this deal, or after a game your score with a link to the same deal (the address bar holds the deal too)</dd>
             <dt>Challenges</dt><dd>on a computer, drag the tiles into a stack (scroll or space turns the one you hold) and press enter to submit it; on a phone, pick a tile with its number or by tapping it. s shows a best play, d goes to the next</dd>
