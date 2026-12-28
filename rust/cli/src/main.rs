@@ -37,7 +37,7 @@ struct Args {
     no_mouse: bool,
 
     /// Step through a recorded play instead of playing, e.g.
-    /// records/free-order-236.txt (moves written as value@level:row:col:rotation).
+    /// records/free-order-262.txt (moves written as value@level:row:col:rotation).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["seed", "tiles"])]
     replay: Option<std::path::PathBuf>,
 }

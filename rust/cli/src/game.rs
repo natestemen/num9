@@ -386,6 +386,15 @@ mod tests {
     }
 
     #[test]
+    fn optimal_free_order_play_replays() {
+        let steps = parse_play(include_str!("../../../records/free-order-262.txt")).unwrap();
+        let game = Game::from_play(&steps).unwrap();
+        assert_eq!(game.placed(), TILES);
+        assert_eq!(game.board.score(), 262);
+        assert_eq!(steps.iter().map(|(_, mv)| mv.layer).max(), Some(6));
+    }
+
+    #[test]
     fn plays_are_read_and_checked() {
         // Record a real game, write it out, read it back.
         let mut g = Game::new(standard_tiles());

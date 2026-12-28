@@ -193,8 +193,7 @@ section[hidden] {
 
 .zoom button,
 .key,
-.decks button,
-.record-list button {
+.decks button {
   font: inherit;
   color: var(--fg);
   background: transparent;
@@ -600,7 +599,7 @@ section[hidden] {
   outline-offset: 2px;
 }
 
-/* Challenges and records. */
+/* Challenges. */
 .decks {
   display: flex;
   flex-wrap: wrap;
@@ -625,43 +624,16 @@ section[hidden] {
   font-size: 0.85em;
 }
 
-.decks button,
-.record-list button {
+.decks button {
   padding: 0.2rem 1ch;
   color: var(--muted);
 }
 
-.decks button.on,
-.record-list button.on {
+.decks button.on {
   color: #000;
   background: var(--accent);
   border-color: var(--accent);
   font-weight: 700;
-}
-
-.record-list .box-body {
-  white-space: normal;
-}
-
-.record-list .list {
-  display: flex;
-  gap: 0.6ch;
-  overflow-x: auto;
-  padding-bottom: 0.4rem;
-}
-
-.record-list button {
-  flex: none;
-  text-align: left;
-  line-height: 1.25;
-}
-
-.record-list button span,
-.record-list button small {
-  display: block;
-  color: inherit;
-  opacity: 0.8;
-  font-size: 0.85em;
 }
 
 /* About. */
@@ -1032,26 +1004,6 @@ button {
   .decks button {
     flex: none;
     min-height: 2.2rem;
-  }
-
-  .record-list {
-    flex: none;
-  }
-
-  /* Two rows of five. */
-  .record-list .list {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 0.35rem;
-    overflow: visible;
-  }
-
-  .record-list .list button {
-    padding: 0.15rem 0.6ch;
-  }
-
-  .record-list button small {
-    display: none;
   }
 
   .modal dl {

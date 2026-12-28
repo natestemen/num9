@@ -1,7 +1,7 @@
 """
 Check an NMBR 9 play against the rules, independently of the engine.
 
-    python records/check_play.py records/free-order-236.txt
+    python records/check_play.py records/free-order-262.txt
 
 The play file needs a line "score N" and the moves as
 "value@level:row:col:rotation" (rotation = clockwise quarter turns of the

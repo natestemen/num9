@@ -75,7 +75,7 @@ rust/Cargo.toml --bin solve -- --seed 42 --level 3 --per-layer 8`.
 terminal game in the browser, running the same engine compiled to
 WebAssembly (`rust/web`). Play with hints, compare your game with the
 engine's on the same deal move by move, try the exactly solved small-deck
-puzzles, and step through the record plays. To build it locally (needs
+puzzles, and step through the optimal 262-point play. To build it locally (needs
 `rustup target add wasm32-unknown-unknown`):
 
 ```sh
@@ -88,28 +88,33 @@ Pushes to `main` rebuild it and publish it to the `gh-pages` branch
 
 ## records
 
-The maximum possible score, with the order of the tiles chosen freely, is an
-open problem ("Nmbr9 as a Constraint Programming Challenge", Lagerkvist 2020,
-cites 229 as the best known, from a BoardGameGeek thread). The `tower`
-command designs stacks from the top down and found 236, and 1,038 distinct
-plays above 200 (`records/above-200`). Large neighbourhood search (`lns`)
-then improved one of those: it lifts off the top of a good stack, 6 to 12
-tiles, and puts them back in the best possible way (an exhaustive search
-from what's left), over and over. It turned a 230 into **241**, reaching
-level 6 with a 7 alone on top: see `records/free-order-241.txt`, and check it
-with `python records/check_play.py records/free-order-241.txt` (standard
-library only, independent of the engine). To step through it in the terminal
-game: `cargo run --release --manifest-path rust/Cargo.toml -p num9-cli --
---replay records/free-order-241.txt` (or `num9 --replay ...` if installed).
-An hour more of the same found nothing higher.
+**262 points is the maximum possible score** with two copies of each digit
+and the freedom to choose the order. The [262-point play](records/free-order-262.txt)
+also reaches the highest possible level, 6. The two 7s on level 5 and the
+8 on top score 118 points between them.
 
-No play can score more than **354**. `records/bound/upper_bound.py` proves
-it with an integer program over which tiles go on which level, using shape
-facts computed exhaustively by `cargo run --release --bin widening` (how
-much wider the level below one or two tiles must be, and how much area a
-level of two or three tiles can hold up). The table is in
-`records/bound/widening.tsv`, and `records/bound/check_constraints.py`
-confirms every recorded play satisfies the constraints.
+[View all seven levels](records/proof/NMBR9-262.pdf) or read the
+[computer-assisted proof](records/proof/README.md). The search first
+enumerates the upper levels exactly and relaxes the geometry below them.
+That leaves 110,603 ways to assign tiles to levels for 263 points or more.
+A top-down search for legal supports rules out every one.
+
+```sh
+# Check the 20 moves with the Python standard library.
+python3 records/check_play.py records/free-order-262.txt
+
+# Step through the play in the terminal.
+cargo run --release --manifest-path rust/Cargo.toml -p num9-cli -- --replay records/free-order-262.txt
+
+# Reproduce the upper bound with Python 3 and a C++17 compiler.
+python3 records/proof/check.py
+```
+
+Earlier searches found [236](records/free-order-236.txt) with `tower`
+and [241](records/free-order-241.txt) with `lns`, which repeatedly rebuilt
+the top of a good stack. The [collection of plays above 200](records/above-200/INDEX.md)
+and the [earlier integer-programming bound of 354](records/bound/upper_bound.py)
+are available for comparison.
 
 ## testing
 

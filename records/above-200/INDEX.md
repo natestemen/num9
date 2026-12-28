@@ -1,9 +1,10 @@
 # Plays scoring above 200 (free tile order)
 
-1,041 distinct towers, best first. Rotations and shifts of the same tower count once; towers differing only in where a leftover tile sits count separately. Check any of them with `python records/check_play.py <file>` or step through it with `num9 --replay <file>`.
+1,042 distinct towers, best first. Rotations and shifts of the same tower count once; towers differing only in where a leftover tile sits count separately. Check any of them with `python records/check_play.py <file>` or step through it with `num9 --replay <file>`.
 
 | score | top level | file |
 | --- | --- | --- |
+| 262 | 6 | [262-L6-4b53974beff36ff8.txt](262-L6-4b53974beff36ff8.txt) |
 | 241 | 6 | [241-L6-2208b0386460609d.txt](241-L6-2208b0386460609d.txt) |
 | 241 | 6 | [241-L6-b5ec14d1bba3b7da.txt](241-L6-b5ec14d1bba3b7da.txt) |
 | 241 | 6 | [241-L6-d766a054b0aa7039.txt](241-L6-d766a054b0aa7039.txt) |
