@@ -75,7 +75,9 @@ rust/Cargo.toml --bin solve -- --seed 42 --level 3 --per-layer 8`.
 terminal game in the browser, running the same engine compiled to
 WebAssembly (`rust/web`). Play with hints, compare your game with the
 engine's on the same deal move by move, try the exactly solved small-deck
-puzzles, and step through the optimal 262-point play. To build it locally (needs
+puzzles, and step through the optimal 262-point play. Its moves come from
+`brain`, the strongest strategy here (see below), with each decision shared
+out among web workers. To build it locally (needs
 `rustup target add wasm32-unknown-unknown`):
 
 ```sh
@@ -158,8 +160,14 @@ still to come but not their order (`num9_core.STRATEGIES`; results under
   finishing with `low_to_base`; the best average final score wins. The
   simulations (64 per spot on average) go out by successive halving: in
   rounds, each dropping the weaker half of the spots still in, so the
-  contenders get most of them. The hints use the same simulations, spread
-  evenly so every spot gets an estimate.
+  contenders get most of them. The terminal game's hints use the same
+  simulations, spread evenly so every spot gets an estimate.
+- `brain:file=weights/brain-2172k.txt`: a small neural network, trained on
+  games it played by itself (`teach`), estimates the points still to come
+  after a move, and a search looks one or two tiles ahead from the most
+  promising ones. At its strongest it averages 100.4, against 87.9 for
+  `monte_carlo` on the same 1,000 deals; [weights](weights/README.md) has the
+  settings and their scores.
 - `keep_support`: `low_to_base`, but a tile going up also avoids stranding
   support: cells of the level below that no tile still to come could ever
   rest on (`num9_core::support`). Spots score `edges touching - 0.15 × cells
