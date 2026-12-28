@@ -503,6 +503,29 @@ impl Default for Search {
     }
 }
 
+impl Search {
+    /// How the best reply to a move is chosen, to judge the move; `ending`
+    /// when that is by looking on to the end of the game.
+    fn reply(self, ending: bool) -> Search {
+        if ending {
+            let top = if self.top2 == 0 { REPLIES } else { self.top2 };
+            Search {
+                top,
+                top2: top,
+                threads: 0,
+                ..self
+            }
+        } else {
+            Search {
+                keep: self.keep,
+                top: self.top2,
+                samples: self.samples2,
+                ..Search::default()
+            }
+        }
+    }
+}
+
 /// A brain at work: the network, and working space.
 pub struct Thinker<'a> {
     brain: &'a Brain,
@@ -610,27 +633,6 @@ impl<'a> Thinker<'a> {
                 weights[bag[k] as usize] += 1.0 / search.samples as f32;
             }
         }
-        // How the reply to each is chosen.
-        let reply = if ending {
-            let top = if search.top2 == 0 {
-                REPLIES
-            } else {
-                search.top2
-            };
-            Search {
-                top,
-                top2: top,
-                threads: 0,
-                ..search
-            }
-        } else {
-            Search {
-                keep: search.keep,
-                top: search.top2,
-                samples: search.samples2,
-                ..Search::default()
-            }
-        };
         if search.threads > 1 {
             let next: Vec<u8> = (0..10u8).filter(|&u| weights[u as usize] > 0.0).collect();
             let jobs = rated.len() * next.len();
@@ -648,11 +650,9 @@ impl<'a> Thinker<'a> {
                             }
                             let mut board = from.clone();
                             let mut rng = Rng::new(seed ^ k as u64);
-                            board
-                                .place(value, moves[k / next.len()].0)
-                                .expect("a legal move");
+                            let m = moves[k / next.len()].0;
                             let u = next[k % next.len()];
-                            let best = thinker.consider(&mut board, u, reply, &mut rng)[0].1;
+                            let best = thinker.reply(&mut board, value, m, u, search, &mut rng);
                             worths[k].store(best.to_bits(), Relaxed);
                         }
                     });
@@ -668,16 +668,35 @@ impl<'a> Thinker<'a> {
             return rated;
         }
         for (m, worth) in rated.iter_mut() {
-            board.place(value, *m).expect("a legal move");
             let mut later = 0.0;
             for u in (0..10u8).filter(|&u| weights[u as usize] > 0.0) {
-                later += weights[u as usize] * self.consider(board, u, reply, rng)[0].1;
+                later += weights[u as usize] * self.reply(board, value, *m, u, search, rng);
             }
-            board.undo();
             *worth = value as f32 * m.layer as f32 + later;
         }
         rated.sort_by(|a, b| b.1.total_cmp(&a.1));
         rated
+    }
+
+    /// The points expected after putting `value` at `mv` if `next` is the
+    /// tile after it: the worth of the best reply, chosen as `search` says.
+    /// Averaged over the tiles that can be next, it judges the move, so this
+    /// is what looking ahead comes down to, in parts that can be shared out.
+    pub fn reply(
+        &mut self,
+        board: &mut Board,
+        value: u8,
+        mv: Move,
+        next: u8,
+        search: Search,
+        rng: &mut Rng,
+    ) -> f32 {
+        let to_come: u8 = left_after(board, value).iter().sum();
+        let how = search.reply(to_come as usize <= search.finish);
+        board.place(value, mv).expect("a legal move");
+        let best = self.consider(board, next, how, rng)[0].1;
+        board.undo();
+        best
     }
 }
 
