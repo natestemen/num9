@@ -22,9 +22,9 @@ use crate::sight::{Scene, LEVELS, SIDE};
 /// The ideas, by the names a spec uses.
 pub const NAMES: [&str; COUNT] = [
     "patience", "edges", "seams", "land", "strand", "next", "choice", "hopes", "compact", "square",
-    "dents", "centre", "span",
+    "dents", "centre", "span", "calm", "pads", "terrace", "chairs", "round",
 ];
-pub const COUNT: usize = 13;
+pub const COUNT: usize = 18;
 
 /// High spots are for high tiles: a spot on level L costs L while many tiles
 /// are to come and nothing at the end. With weight c only tiles worth more
@@ -58,10 +58,24 @@ const DENTS: usize = 10;
 const CENTRE: usize = 11;
 /// Rest on many tiles, like a brick over several others.
 const SPAN: usize = 12;
+/// Don't depend on luck: how little the level the next tile could reach
+/// varies with which tile it is.
+const CALM: usize = 13;
+/// What the 7s, 8s and 9s to come would score if each had its own spot,
+/// highest first, none overlapping ([`crate::ready`], faster).
+const PADS: usize = 14;
+/// Each level about two thirds of the one below: neither wasted ground nor
+/// a level too full to add to.
+const TERRACE: usize = 15;
+/// Don't take a bigger tile's chair: for each bigger tile to come, the
+/// levels it could have reached before this move and can't after.
+const CHAIRS: usize = 16;
+/// Keep the level round: a short outline for its area.
+const ROUND: usize = 17;
 
 /// Ideas about the position a move leads to rather than about the move:
 /// looking ahead, only the last position's count.
-const OF_POSITION: [usize; 3] = [NEXT, CHOICE, HOPES];
+const OF_POSITION: [usize; 5] = [NEXT, CHOICE, HOPES, CALM, PADS];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ideas {
@@ -152,12 +166,47 @@ fn hopes(scene: &Scene, left: &[u8; 10]) -> f64 {
     points
 }
 
+/// The points of the big tiles to come if each took the highest spot that
+/// overlaps no other's.
+fn pads(scene: &Scene, left: &[u8; 10]) -> f64 {
+    let mut taken = [[0u32; SIDE]; LEVELS];
+    let mut points = 0.0;
+    for v in (7..10u8).rev() {
+        for _ in 0..left[v as usize] {
+            let spot = (1..LEVELS)
+                .rev()
+                .filter(|&l| scene.spots(l, v) > 0)
+                .find_map(|l| scene.free_spot(l, v, &taken[l]).map(|s| (l, s)));
+            if let Some((l, (i, cells))) = spot {
+                for (r, row) in cells.into_iter().enumerate() {
+                    taken[l][(i + r).min(SIDE - 1)] |= row;
+                }
+                points += v as f64 * l as f64;
+            }
+        }
+    }
+    points
+}
+
+/// The sides of filled cells that face empty ones.
+fn outline(rows: &[u32]) -> f64 {
+    let sides = (0..rows.len()).map(|r| {
+        let (up, x) = (if r > 0 { rows[r - 1] } else { 0 }, rows[r]);
+        let across = (x ^ (x << 1)).count_ones() + (x >> 31);
+        across + (up ^ x).count_ones()
+    });
+    let last = rows.last().map_or(0, |x| x.count_ones());
+    (sides.sum::<u32>() + last) as f64
+}
+
 /// What stays the same whatever the move: worked out once a turn.
 struct Before<'a> {
     board: &'a Board,
     value: u8,
     scene: Scene,
     left: [u8; 10],
+    /// How high each tile to come could go before this one is placed.
+    highest: [usize; 10],
     /// Tiles still to come after this one, and their share of all of them.
     to_come: f64,
     fade: f64,
@@ -173,6 +222,10 @@ impl<'a> Before<'a> {
             board,
             value,
             middle: middle(scene.filled(0)),
+            highest: std::array::from_fn(|v| match left[v] {
+                0 => 0,
+                _ => scene.highest(v as u8),
+            }),
             scene,
             left,
             to_come,
@@ -219,11 +272,21 @@ impl<'a> Before<'a> {
             let (old, new) = (self.scene.room(l), after.room(l));
             x[STRAND] = -ones((0..SIDE).map(|r| old[r] & !new[r] & !now[r])) * self.fade;
         }
-        if wanted(NEXT) {
-            for v in (1..10u8).filter(|&v| self.left[v as usize] > 0) {
-                let points = v as f64 * after.highest(v) as f64;
-                x[NEXT] += self.left[v as usize] as f64 * points / self.to_come;
+        if wanted(NEXT) || wanted(CHAIRS) || wanted(CALM) {
+            let level: [f64; 10] = std::array::from_fn(|v| match self.left[v] {
+                0 => 0.0,
+                _ => after.highest(v as u8) as f64,
+            });
+            let share = |v: usize| self.left[v] as f64 / self.to_come;
+            let mean = (0..10).map(|v| share(v) * level[v]).sum::<f64>();
+            x[NEXT] = (0..10).map(|v| share(v) * v as f64 * level[v]).sum();
+            let apart = (0..10).map(|v| share(v) * (level[v] - mean).powi(2));
+            x[CALM] = -apart.sum::<f64>().sqrt();
+            for v in self.value as usize + 1..10 {
+                let lost = (self.highest[v] as f64 - level[v]).max(0.0);
+                x[CHAIRS] -= self.left[v] as f64 * (v as f64 - self.value as f64) * lost;
             }
+            x[CHAIRS] *= self.fade / 5.0;
         }
         if wanted(CHOICE) {
             for v in (1..10u8).filter(|&v| self.left[v as usize] > 0) {
@@ -234,6 +297,25 @@ impl<'a> Before<'a> {
                 let choice = f64::from(best.unwrap_or(0)).ln_1p();
                 x[CHOICE] += self.left[v as usize] as f64 * v as f64 * choice / self.to_come;
             }
+        }
+        if wanted(PADS) {
+            x[PADS] = pads(after, &self.left);
+        }
+        if wanted(TERRACE) {
+            let cells = |s: &Scene, l: usize| ones(s.filled(l).iter().copied());
+            let off = |s: &Scene| -> f64 {
+                let steps = (1..LEVELS).map(|k| (cells(s, k) - cells(s, k - 1) * 2.0 / 3.0).abs());
+                steps.sum()
+            };
+            x[TERRACE] = (off(&self.scene) - off(after)) * self.fade / 10.0;
+        }
+        if wanted(ROUND) {
+            // A square's outline is four times the root of its area.
+            let excess = |rows: &[u32]| {
+                let area = ones(rows.iter().copied());
+                outline(rows) / f64::max(4.0 * area.sqrt(), 1.0)
+            };
+            x[ROUND] = (excess(was) - excess(now)) * self.fade;
         }
         if wanted(HOPES) {
             x[HOPES] = hopes(after, &self.left);
@@ -275,6 +357,29 @@ impl<'a> Before<'a> {
     }
 }
 
+/// The number each idea gives each of the `moves`, in the order of
+/// [`NAMES`]; ideas not `wanted` may be left at 0.
+pub fn notes(
+    board: &Board,
+    value: u8,
+    moves: &[Move],
+    wanted: impl Fn(usize) -> bool,
+) -> Vec<[f64; COUNT]> {
+    let before = Before::new(board, value);
+    let mut after = before.scene.clone();
+    let mut last = None;
+    let notes = moves.iter().map(|&mv| {
+        // A level too high for the window: only its points count.
+        if mv.layer >= LEVELS {
+            return [0.0; COUNT];
+        }
+        after.after(&before.scene, last, value, mv);
+        last = Some(mv.layer);
+        before.notes(&after, mv, &wanted)
+    });
+    notes.collect()
+}
+
 impl Ideas {
     /// What each of the `moves` is worth.
     pub fn worths(&self, board: &Board, value: u8, moves: &[Move]) -> Vec<f64> {
@@ -284,22 +389,8 @@ impl Ideas {
     /// The same, and what of it is the move's own rather than the
     /// position's (see [`OF_POSITION`]).
     fn rate(&self, board: &Board, value: u8, moves: &[Move]) -> (Vec<f64>, Vec<f64>) {
-        let before = Before::new(board, value);
-        let mut after = before.scene.clone();
-        let mut last = None;
         let points = |mv: Move| value as f64 * mv.layer as f64;
-        let notes: Vec<[f64; COUNT]> = moves
-            .iter()
-            .map(|&mv| {
-                // A level too high for the window's: only its points count.
-                if mv.layer >= LEVELS {
-                    return [0.0; COUNT];
-                }
-                after.after(&before.scene, last, value, mv);
-                last = Some(mv.layer);
-                before.notes(&after, mv, |k| self.weights[k] != 0.0)
-            })
-            .collect();
+        let notes = notes(board, value, moves, |k| self.weights[k] != 0.0);
         if self.vote {
             let mut votes = vec![0.0; moves.len()];
             let mut cast = |weight: f64, liked: Vec<f64>| {
@@ -476,6 +567,16 @@ mod tests {
                     .map(|(a, b, c, d)| (b - a, d - c))
                     .unwrap();
                 near(SQUARE, -(a as f64 - b as f64).abs() * fade);
+                // Chairs: what bigger tiles could reach before and can't now.
+                let reach = |b: &Board, v: u8| {
+                    let moves = b.find_valid_moves(v);
+                    moves.iter().map(|m| m.layer).max().unwrap() as f64
+                };
+                let chairs = (value + 1..10).map(|v| {
+                    let lost = (reach(board, v) - reach(&there, v)).max(0.0);
+                    before.left[v as usize] as f64 * (v - value) as f64 * lost
+                });
+                near(CHAIRS, -chairs.sum::<f64>() * fade / 5.0);
                 if mv.layer > 0 {
                     assert!(x[SPAN] >= 0.0, "a raised tile rests on two");
                 }
@@ -492,6 +593,46 @@ mod tests {
         let rows = [0b1011u32, 0b1101, 0b1111];
         assert_eq!(dents(&rows), 2.0);
         assert_eq!(dents(&[0b11, 0b01]), 0.0);
+    }
+
+    #[test]
+    fn outlines_count_the_sides_that_show() {
+        // Two cells side by side, and one alone in the last column.
+        assert_eq!(outline(&[0b11, 0]), 6.0);
+        assert_eq!(outline(&[0, 1 << 31]), 4.0);
+        // A ring around a hole: twelve outside, four inside.
+        assert_eq!(outline(&[0b111, 0b101, 0b111]), 16.0);
+    }
+
+    #[test]
+    fn pads_are_free_spots_of_their_own() {
+        let mut shared = 0;
+        each_position(6, |board, value, _| {
+            let left = left_after(board, value);
+            let scene = Scene::new(board, &left);
+            let (mut one_each, mut any) = (0.0, 0.0);
+            for v in (7..10u8).filter(|&v| left[v as usize] > 0) {
+                let Some(l) = (1..LEVELS).rev().find(|&l| scene.spots(l, v) > 0) else {
+                    continue;
+                };
+                // The spot found is a real one: filled below, empty here.
+                let (i, cells) = scene.free_spot(l, v, &[0; SIDE]).unwrap();
+                for (r, row) in cells.into_iter().enumerate() {
+                    assert_eq!(row & !scene.filled(l - 1)[i + r], 0);
+                    assert_eq!(row & scene.filled(l)[i + r], 0);
+                }
+                assert_eq!(ones(cells.into_iter()), shape(v, 0).tiles as f64);
+                // With everything taken there is none.
+                assert!(scene.free_spot(l, v, &[u32::MAX; SIDE]).is_none());
+                one_each = f64::max(one_each, v as f64 * l as f64);
+                any += (left[v as usize] as usize * v as usize * l) as f64;
+            }
+            let p = pads(&scene, &left);
+            assert!(p <= any);
+            assert!(any == 0.0 || p > 0.0);
+            shared += (p < any) as usize;
+        });
+        assert!(shared > 0, "tiles do compete for spots");
     }
 
     #[test]

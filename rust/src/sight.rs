@@ -474,6 +474,41 @@ impl Scene {
         &self.rooms[l].any[..SIDE]
     }
 
+    /// A spot for `value` on level `l` that uses no cell of `taken`: its
+    /// first row and the cells of its four rows.
+    pub(crate) fn free_spot(
+        &self,
+        l: usize,
+        value: u8,
+        taken: &[u32; SIDE],
+    ) -> Option<(usize, [u32; 4])> {
+        let (below, level) = (&self.levels[l - 1], &self.levels[l]);
+        masks()[value as usize].iter().find_map(|mask| {
+            (below.lo..below.hi.min(SIDE - 3)).find_map(|i| {
+                let (mut ok, mut two) = (u32::MAX, 0u32);
+                for &(r, c) in &mask.cells {
+                    let at = i + r;
+                    ok &= (below.filled[at] & !level.filled[at] & !taken[at]) >> c;
+                }
+                for &(r, c) in &mask.h_pairs {
+                    two |= below.right[i + r] >> c;
+                }
+                for &(r, c) in &mask.v_pairs {
+                    two |= below.down[i + r] >> c;
+                }
+                let spots = ok & two;
+                (spots != 0).then(|| {
+                    let j = spots.trailing_zeros();
+                    let mut cells = [0u32; 4];
+                    mask.cells
+                        .iter()
+                        .for_each(|&(r, c)| cells[r] |= 1 << (c + j));
+                    (i, cells)
+                })
+            })
+        })
+    }
+
     /// The spots a tile of `value` to come has on level `l`.
     pub fn spots(&self, l: usize, value: u8) -> u32 {
         self.rooms[l].spots[value as usize]

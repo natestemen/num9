@@ -24,7 +24,7 @@ const TRIED: usize = 32;
 const KEPT: usize = 8;
 /// How far to vary each weight at first, about what a useful one is.
 const REACH: [f64; COUNT] = [
-    2.0, 0.4, 0.4, 0.4, 0.1, 0.5, 0.3, 0.3, 0.2, 0.3, 0.4, 0.3, 0.5,
+    2.0, 0.4, 0.4, 0.4, 0.1, 0.5, 0.3, 0.3, 0.2, 0.3, 0.4, 0.3, 0.5, 0.5, 0.1, 0.3, 0.3, 0.5,
 ];
 
 fn usage() -> ! {
