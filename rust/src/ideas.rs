@@ -1,0 +1,531 @@
+//! Simple ideas about what makes a good spot, to try alone, together or as a
+//! committee.
+//!
+//! Each idea is one number per move, larger for what the idea likes, and a
+//! move is worth its points plus a weight times each idea's number. So an
+//! idea can be tried by itself, any mix of them is a strategy, and weights
+//! can be tuned (`bin/tune`). A spec names the ideas it wants:
+//! `ideas:patience=4,edges=0.3`.
+//!
+//! Ideas about building for later fade as the tiles run out: they count in
+//! proportion to the tiles still to come.
+//!
+//! With `vote=1` the ideas don't add up numbers but vote: each ranks the
+//! moves, and its weight is how many votes it has. With `top=K` the best K
+//! moves are judged by the best replies to every tile that can come next.
+
+use crate::board::{Board, Move};
+use crate::learn::left_after;
+use crate::piece::shape;
+use crate::sight::{Scene, LEVELS, SIDE};
+
+/// The ideas, by the names a spec uses.
+pub const NAMES: [&str; COUNT] = [
+    "patience", "edges", "seams", "land", "strand", "next", "choice", "hopes", "compact", "square",
+    "dents", "centre", "span",
+];
+pub const COUNT: usize = 13;
+
+/// High spots are for high tiles: a spot on level L costs L while many tiles
+/// are to come and nothing at the end. With weight c only tiles worth more
+/// than c want to go up at first, and by the end all do.
+const PATIENCE: usize = 0;
+/// Touch as many edges on the level as possible.
+const EDGES: usize = 1;
+/// A raised tile must rest on two others, so what the next level needs is
+/// open seams between tiles: count those made less those covered, each
+/// times the level it serves.
+const SEAMS: usize = 2;
+/// Cells where a tile to come could rest: those gained less those used up,
+/// each times its level.
+const LAND: usize = 3;
+/// Avoid cutting off cells that a tile could have rested on.
+const STRAND: usize = 4;
+/// What the next tile would score, on average, going as high as it can.
+const NEXT: usize = 5;
+/// How many spots there are to pick from on each tile's best level.
+const CHOICE: usize = 6;
+/// What the tiles to come would score if each, from the highest down, took
+/// room on the highest level that has some ([`crate::matching`], faster).
+const HOPES: usize = 7;
+/// Keep the level's bounding box small.
+const COMPACT: usize = 8;
+/// Keep the level as wide as it is long.
+const SQUARE: usize = 9;
+/// Avoid empty cells with neighbours on three sides or more.
+const DENTS: usize = 10;
+/// Build over the middle of the ground.
+const CENTRE: usize = 11;
+/// Rest on many tiles, like a brick over several others.
+const SPAN: usize = 12;
+
+/// Ideas about the position a move leads to rather than about the move:
+/// looking ahead, only the last position's count.
+const OF_POSITION: [usize; 3] = [NEXT, CHOICE, HOPES];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ideas {
+    /// What a point scored now counts.
+    pub points: f64,
+    /// The weight of each idea, in the order of [`NAMES`].
+    pub weights: [f64; COUNT],
+    /// Rank the moves by votes instead of adding up.
+    pub vote: bool,
+    /// Moves to look one tile ahead from (0: none).
+    pub top: usize,
+}
+
+impl Default for Ideas {
+    /// No ideas: as many points as possible now.
+    fn default() -> Self {
+        Ideas {
+            points: 1.0,
+            weights: [0.0; COUNT],
+            vote: false,
+            top: 0,
+        }
+    }
+}
+
+fn ones(rows: impl Iterator<Item = u32>) -> f64 {
+    rows.map(|x| x.count_ones()).sum::<u32>() as f64
+}
+
+/// Empty cells of a level with three or four filled neighbours.
+fn dents(rows: &[u32]) -> f64 {
+    let at = |r: usize| rows.get(r).copied().unwrap_or(0);
+    ones((0..rows.len()).map(|r| {
+        let up = if r > 0 { rows[r - 1] } else { 0 };
+        let (a, b, c, d) = (up, at(r + 1), rows[r] << 1, rows[r] >> 1);
+        (a & b & (c | d) | c & d & (a | b)) & !rows[r]
+    }))
+}
+
+/// First and last row and column with filled cells, as (rows, columns).
+fn extent(rows: &[u32]) -> (f64, f64) {
+    let all = rows.iter().fold(0, |a, b| a | b);
+    if all == 0 {
+        return (0.0, 0.0);
+    }
+    let lo = rows.iter().position(|&x| x != 0).unwrap();
+    let hi = rows.iter().rposition(|&x| x != 0).unwrap();
+    let width = 32 - all.leading_zeros() - all.trailing_zeros();
+    ((hi - lo + 1) as f64, width as f64)
+}
+
+/// The middle of the filled cells, as (row, column).
+fn middle(rows: &[u32]) -> (f64, f64) {
+    let (mut n, mut r, mut c) = (0.0, 0.0, 0.0);
+    for (i, &row) in rows.iter().enumerate() {
+        let mut bits = row;
+        while bits != 0 {
+            n += 1.0;
+            r += i as f64;
+            c += bits.trailing_zeros() as f64;
+            bits &= bits - 1;
+        }
+    }
+    (r / f64::max(n, 1.0), c / f64::max(n, 1.0))
+}
+
+/// The points of the tiles `left` if each, from the highest down, took room
+/// on the highest level where it has a spot and enough room is left.
+fn hopes(scene: &Scene, left: &[u8; 10]) -> f64 {
+    let mut room: [f64; LEVELS] = std::array::from_fn(|l| {
+        if l == 0 {
+            0.0
+        } else {
+            ones(scene.room(l).iter().copied())
+        }
+    });
+    let mut points = 0.0;
+    for v in (1..10u8).rev() {
+        let size = shape(v, 0).tiles as f64;
+        for _ in 0..left[v as usize] {
+            let fits = |&l: &usize| scene.spots(l, v) > 0 && room[l] >= size;
+            if let Some(l) = (1..LEVELS).rev().find(fits) {
+                room[l] -= size;
+                points += v as f64 * l as f64;
+            }
+        }
+    }
+    points
+}
+
+/// What stays the same whatever the move: worked out once a turn.
+struct Before<'a> {
+    board: &'a Board,
+    value: u8,
+    scene: Scene,
+    left: [u8; 10],
+    /// Tiles still to come after this one, and their share of all of them.
+    to_come: f64,
+    fade: f64,
+    middle: (f64, f64),
+}
+
+impl<'a> Before<'a> {
+    fn new(board: &'a Board, value: u8) -> Before<'a> {
+        let left = left_after(board, value);
+        let scene = Scene::new(board, &left);
+        let to_come = left.iter().sum::<u8>() as f64;
+        Before {
+            board,
+            value,
+            middle: middle(scene.filled(0)),
+            scene,
+            left,
+            to_come,
+            fade: to_come / 19.0,
+        }
+    }
+
+    /// The ideas' numbers for the move that led to `after`; 0 for those
+    /// not `wanted`.
+    fn notes(&self, after: &Scene, mv: Move, wanted: impl Fn(usize) -> bool) -> [f64; COUNT] {
+        let mut x = [0.0; COUNT];
+        if self.to_come == 0.0 {
+            return x;
+        }
+        let (l, level) = (mv.layer, mv.layer as f64);
+        let (was, now) = (self.scene.filled(l), after.filled(l));
+        let tile = || was.iter().zip(now).map(|(a, b)| b & !a);
+        let edges = self.board.num_edges_touching(self.value, mv) as f64;
+        if wanted(PATIENCE) {
+            x[PATIENCE] = -level * self.fade;
+        }
+        if wanted(EDGES) {
+            x[EDGES] = edges * self.fade;
+        }
+        if wanted(SEAMS) {
+            let mut covered = 0.0;
+            if l > 0 {
+                let (right, down) = self.scene.seams(l - 1);
+                let tile: Vec<u32> = tile().collect();
+                covered = ones((0..SIDE).map(|r| tile[r] & (tile[r] >> 1) & right[r]))
+                    + ones((0..SIDE - 1).map(|r| tile[r] & tile[r + 1] & down[r]));
+            }
+            x[SEAMS] = (edges * (level + 1.0) - covered * level) * self.fade / 5.0;
+        }
+        if wanted(LAND) {
+            let cells = |s: &Scene, l: usize| ones(s.room(l).iter().copied());
+            // Only these two levels' room changes.
+            for k in l.max(1)..(l + 2).min(LEVELS) {
+                x[LAND] += k as f64 * (cells(after, k) - cells(&self.scene, k));
+            }
+            x[LAND] *= self.fade / 10.0;
+        }
+        if wanted(STRAND) && l > 0 {
+            let (old, new) = (self.scene.room(l), after.room(l));
+            x[STRAND] = -ones((0..SIDE).map(|r| old[r] & !new[r] & !now[r])) * self.fade;
+        }
+        if wanted(NEXT) {
+            for v in (1..10u8).filter(|&v| self.left[v as usize] > 0) {
+                let points = v as f64 * after.highest(v) as f64;
+                x[NEXT] += self.left[v as usize] as f64 * points / self.to_come;
+            }
+        }
+        if wanted(CHOICE) {
+            for v in (1..10u8).filter(|&v| self.left[v as usize] > 0) {
+                let best = (1..LEVELS)
+                    .rev()
+                    .map(|l| after.spots(l, v))
+                    .find(|&n| n > 0);
+                let choice = f64::from(best.unwrap_or(0)).ln_1p();
+                x[CHOICE] += self.left[v as usize] as f64 * v as f64 * choice / self.to_come;
+            }
+        }
+        if wanted(HOPES) {
+            x[HOPES] = hopes(after, &self.left);
+        }
+        if wanted(COMPACT) {
+            let ((a, b), (c, d)) = (extent(was), extent(now));
+            let grown = if a == 0.0 { 0.0 } else { c * d - a * b };
+            x[COMPACT] = -grown * self.fade / 5.0;
+        }
+        if wanted(SQUARE) {
+            let (h, w) = extent(now);
+            x[SQUARE] = -(h - w).abs() * self.fade;
+        }
+        if wanted(DENTS) {
+            x[DENTS] = (dents(was) - dents(now)) * self.fade;
+        }
+        if wanted(CENTRE) && self.board.pieces().len() > 1 {
+            let tile: Vec<u32> = tile().collect();
+            let (a, b) = middle(&tile);
+            x[CENTRE] = -(a - self.middle.0).hypot(b - self.middle.1) * self.fade;
+        }
+        if wanted(SPAN) && l > 0 {
+            let s = shape(self.value, mv.rot);
+            let mine = |r: usize, c: usize| r < s.h && c < s.w && s.rows[r] >> c & 1 == 1;
+            let under = self.board.pieces().iter().filter(|p| p.mv.layer + 1 == l);
+            let rests = under.filter(|p| {
+                let mut cells = shape(p.value, p.mv.rot).cells();
+                cells.any(|(r, c)| {
+                    let at = (
+                        (p.mv.i + r).checked_sub(mv.i),
+                        (p.mv.j + c).checked_sub(mv.j),
+                    );
+                    matches!(at, (Some(r), Some(c)) if mine(r, c))
+                })
+            });
+            x[SPAN] = (rests.count() as f64 - 2.0) * self.fade;
+        }
+        x
+    }
+}
+
+impl Ideas {
+    /// What each of the `moves` is worth.
+    pub fn worths(&self, board: &Board, value: u8, moves: &[Move]) -> Vec<f64> {
+        self.rate(board, value, moves).0
+    }
+
+    /// The same, and what of it is the move's own rather than the
+    /// position's (see [`OF_POSITION`]).
+    fn rate(&self, board: &Board, value: u8, moves: &[Move]) -> (Vec<f64>, Vec<f64>) {
+        let before = Before::new(board, value);
+        let mut after = before.scene.clone();
+        let mut last = None;
+        let points = |mv: Move| value as f64 * mv.layer as f64;
+        let notes: Vec<[f64; COUNT]> = moves
+            .iter()
+            .map(|&mv| {
+                // A level too high for the window's: only its points count.
+                if mv.layer >= LEVELS {
+                    return [0.0; COUNT];
+                }
+                after.after(&before.scene, last, value, mv);
+                last = Some(mv.layer);
+                before.notes(&after, mv, |k| self.weights[k] != 0.0)
+            })
+            .collect();
+        if self.vote {
+            let mut votes = vec![0.0; moves.len()];
+            let mut cast = |weight: f64, liked: Vec<f64>| {
+                if weight == 0.0 {
+                    return;
+                }
+                // Its share of the moves an idea likes less, ties halved.
+                let mut sorted = liked.clone();
+                sorted.sort_by(f64::total_cmp);
+                for (vote, x) in votes.iter_mut().zip(liked) {
+                    let less = sorted.partition_point(|&y| y < x);
+                    let same = sorted.partition_point(|&y| y <= x) - less;
+                    *vote += weight * (less as f64 + same as f64 / 2.0) / moves.len() as f64;
+                }
+            };
+            cast(self.points, moves.iter().map(|&m| points(m)).collect());
+            for k in 0..COUNT {
+                cast(self.weights[k], notes.iter().map(|x| x[k]).collect());
+            }
+            return (votes.clone(), votes);
+        }
+        let own = |k: &usize| !OF_POSITION.contains(k);
+        let of = |x: &[f64; COUNT], k: usize| self.weights[k] * x[k];
+        let mine: Vec<f64> = moves
+            .iter()
+            .zip(&notes)
+            .map(|(&m, x)| {
+                self.points * points(m) + (0..COUNT).filter(own).map(|k| of(x, k)).sum::<f64>()
+            })
+            .collect();
+        let all = mine.iter().zip(&notes);
+        let all = all.map(|(m, x)| m + OF_POSITION.iter().map(|&k| of(x, k)).sum::<f64>());
+        (all.collect(), mine)
+    }
+
+    /// The best moves, by index.
+    pub fn best(&self, board: &Board, value: u8, moves: &[Move]) -> Vec<usize> {
+        let (mut worths, mine) = self.rate(board, value, moves);
+        let left = left_after(board, value);
+        let to_come: u8 = left.iter().sum();
+        if self.top > 0 && to_come > 0 && !self.vote {
+            let mut order: Vec<usize> = (0..moves.len()).collect();
+            order.sort_by(|&a, &b| worths[b].total_cmp(&worths[a]));
+            worths.fill(f64::MIN);
+            let mut board = board.clone();
+            for &k in order.iter().take(self.top) {
+                board.place(value, moves[k]).expect("a legal move");
+                worths[k] = mine[k];
+                for u in (0..10u8).filter(|&u| left[u as usize] > 0) {
+                    let replies = self.worths(&board, u, &board.find_valid_moves(u));
+                    let best = replies.into_iter().fold(f64::MIN, f64::max);
+                    worths[k] += best * left[u as usize] as f64 / to_come as f64;
+                }
+                board.undo();
+            }
+        }
+        let best = worths.iter().copied().fold(f64::MIN, f64::max);
+        // Sums in another order can differ in the last digits.
+        let enough = best - 1e-9 * best.abs().max(1.0);
+        (0..moves.len()).filter(|&k| worths[k] >= enough).collect()
+    }
+
+    /// Change the setting `key` of a spec; false if there is none.
+    pub fn set(&mut self, key: &str, value: f64) -> bool {
+        match key {
+            "points" => self.points = value,
+            "vote" => self.vote = value != 0.0,
+            "top" => self.top = value as usize,
+            _ => match NAMES.iter().position(|&n| n == key) {
+                Some(k) => self.weights[k] = value,
+                None => return false,
+            },
+        }
+        true
+    }
+
+    /// The spec that makes this.
+    pub fn spec(&self) -> String {
+        let mut out = vec![];
+        if self.points != 1.0 {
+            out.push(format!("points={}", self.points));
+        }
+        let set = NAMES.iter().zip(self.weights).filter(|w| w.1 != 0.0);
+        out.extend(set.map(|(name, w)| format!("{name}={w}")));
+        if self.vote {
+            out.push("vote=1".into());
+        }
+        if self.top > 0 {
+            out.push(format!("top={}", self.top));
+        }
+        match out.is_empty() {
+            true => "ideas".into(),
+            false => format!("ideas:{}", out.join(",")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::shuffled_tiles;
+    use crate::rng::Rng;
+    use crate::strategies::Strategy;
+    use crate::support::{stranded, values_to_come};
+
+    fn all() -> Ideas {
+        Ideas {
+            weights: [1.0; COUNT],
+            ..Ideas::default()
+        }
+    }
+
+    /// Positions of games with random moves among the best few levels.
+    fn each_position(games: u64, mut f: impl FnMut(&Board, u8, &[Move])) {
+        for seed in 0..games {
+            let mut rng = Rng::new(seed);
+            let mut board = Board::new();
+            for v in shuffled_tiles(&mut rng) {
+                let moves = board.find_valid_moves(v);
+                f(&board, v, &moves);
+                let top = moves.iter().map(|m| m.layer).max().unwrap();
+                let up = rng.below(3) > 0;
+                let some: Vec<Move> = moves
+                    .into_iter()
+                    .filter(|m| m.layer == if up { top } else { 0 })
+                    .collect();
+                board.place(v, some[rng.below(some.len())]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_numbers_are_what_they_say() {
+        let mut stranding = 0;
+        each_position(6, |board, value, moves| {
+            let before = Before::new(board, value);
+            for &mv in moves.iter().step_by(7).filter(|m| m.layer < LEVELS) {
+                let mut after = before.scene.clone();
+                after.after(&before.scene, None, value, mv);
+                let x = before.notes(&after, mv, |_| true);
+                if before.to_come == 0.0 {
+                    assert_eq!(x, [0.0; COUNT]);
+                    continue;
+                }
+                let mut there = board.clone();
+                there.place(value, mv).unwrap();
+                // Random play can sprawl out of the window; good play doesn't.
+                let (a, b, c, d) = there.layer_bbox(0).unwrap();
+                if (b - a).max(d - c) >= 22 {
+                    continue;
+                }
+                let fade = before.fade;
+                let near = |k: usize, y: f64| assert!((x[k] - y).abs() < 1e-9, "{}", NAMES[k]);
+                near(PATIENCE, -(mv.layer as f64) * fade);
+                near(EDGES, board.num_edges_touching(value, mv) as f64 * fade);
+                // The next tile's average, going as high as it can.
+                let next = (0..10u8).map(|v| {
+                    let top = there.find_valid_moves(v).iter().map(|m| m.layer).max();
+                    before.left[v as usize] as f64 * v as f64 * top.unwrap() as f64
+                });
+                near(NEXT, next.sum::<f64>() / before.to_come);
+                // Placing from scratch leaves the same room and seams.
+                let fresh = Scene::new(&there, &before.left);
+                let land = |s: &Scene| -> f64 {
+                    let cells = (1..LEVELS).map(|l| l as f64 * ones(s.room(l).iter().copied()));
+                    cells.sum()
+                };
+                near(LAND, (land(&fresh) - land(&before.scene)) * fade / 10.0);
+                let s = stranded(board, value, mv, &values_to_come(board, value));
+                near(STRAND, -(s as f64) * fade);
+                stranding += s;
+                let (a, b) = there
+                    .layer_bbox(mv.layer)
+                    .map(|(a, b, c, d)| (b - a, d - c))
+                    .unwrap();
+                near(SQUARE, -(a as f64 - b as f64).abs() * fade);
+                if mv.layer > 0 {
+                    assert!(x[SPAN] >= 0.0, "a raised tile rests on two");
+                }
+            }
+        });
+        assert!(stranding > 0);
+    }
+
+    #[test]
+    fn dents_are_cells_nearly_closed_in() {
+        // ##.#   the gap has three filled neighbours; the hole in the
+        // #.##   second row has four, and the corner cells two or fewer.
+        // ####
+        let rows = [0b1011u32, 0b1101, 0b1111];
+        assert_eq!(dents(&rows), 2.0);
+        assert_eq!(dents(&[0b11, 0b01]), 0.0);
+    }
+
+    #[test]
+    fn no_ideas_means_going_up() {
+        let greedy = Ideas::default();
+        each_position(4, |board, value, moves| {
+            let top = moves.iter().map(|m| m.layer).max().unwrap();
+            for k in greedy.best(board, value, moves) {
+                assert!(value == 0 || moves[k].layer == top);
+            }
+        });
+    }
+
+    #[test]
+    fn every_way_of_deciding_plays_whole_games() {
+        let ways = [
+            all(),
+            Ideas {
+                vote: true,
+                ..all()
+            },
+            Ideas { top: 2, ..all() },
+        ];
+        for ideas in ways {
+            let spec = ideas.spec();
+            assert_eq!(Strategy::from_spec(&spec), Ok(Strategy::Ideas(ideas)));
+            let mut rng = Rng::new(3);
+            let mut board = Board::new();
+            for v in shuffled_tiles(&mut rng) {
+                let mv = Strategy::Ideas(ideas).choose(&board, v, &mut rng);
+                board.place(v, mv).unwrap();
+            }
+            assert_eq!(board.pieces().len(), 20);
+        }
+        assert!(Strategy::from_spec("ideas:luck=1").is_err());
+    }
+}

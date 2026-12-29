@@ -8,6 +8,7 @@
 use crate::board::{Board, Move};
 use crate::brain::{Brain, Search, Thinker};
 use crate::game::TILES;
+use crate::ideas::Ideas;
 use crate::learn::{self, Lookahead, Model};
 use crate::matching;
 use crate::piece::shape;
@@ -103,6 +104,10 @@ pub enum Strategy {
     Matching {
         weight: f64,
     },
+    /// The move worth most by a mix of simple ideas (see [`crate::ideas`]).
+    /// From a spec: `ideas:patience=4,edges=0.3`, a weight for each idea
+    /// wanted; `vote=1` has them vote, `top=K` looks one tile ahead.
+    Ideas(Ideas),
     /// The move worth most now plus what a network taught by self-play
     /// predicts is still to come (see [`crate::learn`] and `bin/selfplay`),
     /// looking one tile ahead if `look` says so. From a spec:
@@ -189,6 +194,7 @@ impl Strategy {
                 compact: 0.0,
                 support: 0.0,
             },
+            "ideas" => Strategy::Ideas(Ideas::default()),
             _ => return None,
         })
     }
@@ -284,6 +290,12 @@ impl Strategy {
                     | Strategy::Climb { endgame, .. },
                     "endgame",
                 ) => *endgame = int()?,
+                (Strategy::Ideas(ideas), _) => {
+                    if !ideas.set(key, value.parse().map_err(|_| bad())?) {
+                        let ideas = crate::ideas::NAMES.join(", ");
+                        return Err(format!("ideas are {ideas}, not {key:?}"));
+                    }
+                }
                 (Strategy::Climb { ground_cap, .. }, "ground_cap") => *ground_cap = int()?,
                 (Strategy::Ready { weight, .. }, "weight") => {
                     *weight = value.parse().map_err(|_| bad())?
@@ -317,9 +329,7 @@ impl Strategy {
                     mc.halving = value == "1" || value == "true"
                 }
                 (Strategy::MonteCarlo(mc), "policy") => {
-                    // A policy with settings: name/key=value/key=value.
-                    let nested = value.replacen('/', ":", 1).replace('/', ",");
-                    *mc.policy = Strategy::from_spec(&nested)?;
+                    *mc.policy = nested(value)?;
                 }
                 (Strategy::MonteCarlo(mc), "hindsight") => {
                     mc.hindsight = value.parse().map_err(|_| bad())?
@@ -384,6 +394,7 @@ impl Strategy {
                 }
             }
             Strategy::MonteCarlo(mc) => rollout::monte_carlo(board, value, &moves, mc),
+            Strategy::Ideas(ideas) => ideas.best(board, value, &moves),
             Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
             Strategy::Ready {
                 weight,
@@ -438,6 +449,11 @@ impl Strategy {
         let d = self.decide(board, value);
         d.moves[*rng.choose(&d.candidates)]
     }
+}
+
+/// A strategy inside another's spec: `name/key=value/key=value`.
+fn nested(spec: &str) -> Result<Strategy, String> {
+    Strategy::from_spec(&spec.replacen('/', ":", 1).replace('/', ","))
 }
 
 fn indices_on_layer(moves: &[Move], layer: usize) -> Vec<usize> {

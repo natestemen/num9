@@ -409,6 +409,14 @@ impl Scene {
             if self.levels[l - 1].tiles < 2 {
                 continue;
             }
+            // For tiles to come it is known where they could rest.
+            let known = self.left[value as usize] > 0;
+            if known && self.rooms[l].spots[value as usize] == 0 {
+                continue;
+            }
+            if known && self.levels[l].tiles == 0 {
+                return l;
+            }
             if self.levels[l].tiles == 0 {
                 // Room there means a spot: nothing to touch.
                 let mut r = NO_ROOM;
@@ -446,6 +454,29 @@ impl Scene {
                 ok & two & touch != 0
             })
         })
+    }
+
+    /// Level `l`'s filled cells, one word per row of the window.
+    pub fn filled(&self, l: usize) -> &[u32] {
+        &self.levels[l].filled[..SIDE]
+    }
+
+    /// The borders between tiles on level `l`: along the right and along the
+    /// bottom side of the cells set.
+    pub fn seams(&self, l: usize) -> (&[u32], &[u32]) {
+        let level = &self.levels[l];
+        (&level.right[..SIDE], &level.down[..SIDE])
+    }
+
+    /// The cells of level `l`, above the ground, that some tile to come
+    /// could cover.
+    pub fn room(&self, l: usize) -> &[u32] {
+        &self.rooms[l].any[..SIDE]
+    }
+
+    /// The spots a tile of `value` to come has on level `l`.
+    pub fn spots(&self, l: usize, value: u8) -> u32 {
+        self.rooms[l].spots[value as usize]
     }
 
     /// The summary numbers (see the module's description).

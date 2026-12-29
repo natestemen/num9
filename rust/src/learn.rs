@@ -422,7 +422,7 @@ impl Net {
 }
 
 /// A standard normal sample (Box–Muller).
-pub(crate) fn normal(rng: &mut Rng) -> f32 {
+pub fn normal(rng: &mut Rng) -> f32 {
     let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     let v = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     ((-2.0 * (u.max(1e-12)).ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32

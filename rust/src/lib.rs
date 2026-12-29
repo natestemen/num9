@@ -12,6 +12,7 @@ pub mod elo;
 pub mod exact;
 pub mod freeorder;
 pub mod game;
+pub mod ideas;
 pub mod learn;
 pub mod luck;
 pub mod matching;
