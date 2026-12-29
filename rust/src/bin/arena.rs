@@ -1,7 +1,7 @@
 //! Strategies head to head on the same deals:
 //!
 //!     cargo run --release --bin arena -- [--games N] [--seed S] [--threads T]
-//!         [--baseline SPEC] [--luck SPEC] [--memory FILE] [--readme] SPEC...
+//!         [--baseline SPEC] [--luck SPEC] [--memory FILE] [--elo] [--readme] SPEC...
 //!
 //! Every strategy plays deals seed, seed + 1, ... (the same tiles in the same
 //! order for all of them), so the difference between two strategies on the
@@ -18,6 +18,10 @@
 //! less that luck: the same on average, but far steadier, so a few hundred
 //! games tell as much as thousands.
 //!
+//! With --elo, a ladder follows: Elo ratings from every pair's wins (see
+//! `num9_core::elo`), best first, the baseline at 1000. An Elo rating says
+//! how often a strategy wins, not by how much; the averages say that.
+//!
 //! With --memory, the games in FILE aren't played again, and the others are
 //! added to it as they finish. It goes by the SPECs alone: start a new FILE
 //! when a strategy or its weights change.
@@ -29,6 +33,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use num9_core::brain::Thinker;
+use num9_core::elo::ratings;
 use num9_core::game::play_and;
 use num9_core::luck::luck;
 use num9_core::Strategy;
@@ -133,7 +138,7 @@ fn mean_se(xs: &[f64]) -> (f64, f64) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: arena [--games N] [--seed S] [--threads T] [--baseline SPEC] [--luck SPEC] [--memory FILE] [--readme] SPEC..."
+        "usage: arena [--games N] [--seed S] [--threads T] [--baseline SPEC] [--luck SPEC] [--memory FILE] [--elo] [--readme] SPEC..."
     );
     std::process::exit(2)
 }
@@ -143,7 +148,7 @@ fn main() {
     let mut seed = 1;
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut baseline = String::from("low_to_base");
-    let mut readme = false;
+    let (mut readme, mut elo) = (false, false);
     let (mut judge, mut memory) = (None, Memory::default());
     let mut specs = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -164,6 +169,7 @@ fn main() {
                 judge = Some((spec, by));
             }
             "--memory" => memory = Memory::open(&value()),
+            "--elo" => elo = true,
             "--readme" => readme = true,
             _ if a.starts_with("--") => usage(),
             _ => specs.push(a),
@@ -215,6 +221,26 @@ fn main() {
             "| `{}` |{averages} {} | {} | {speed} |\n",
             r.spec, versus.0, versus.1
         );
+    }
+    if elo {
+        let mut ladder: Vec<&Run> = vec![base];
+        ladder.extend(runs.iter().filter(|r| r.spec != baseline));
+        let scores: Vec<Vec<i64>> = ladder
+            .iter()
+            .map(|r| r.scores.iter().map(|s| s.0).collect())
+            .collect();
+        let rated = ratings(&scores.iter().map(|s| &s[..]).collect::<Vec<_>>());
+        let mut ladder: Vec<(&Run, (f64, f64))> = ladder.into_iter().zip(rated).collect();
+        ladder.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+        table += "\n| | strategy | Elo | avg |\n| --- | --- | --- | --- |\n";
+        for (place, (r, (rating, error))) in (1..).zip(ladder) {
+            let (avg, _) = mean_se(&r.scores.iter().map(|s| s.0 as f64).collect::<Vec<_>>());
+            table += &format!(
+                "| {place} | `{}` | {:.0} ± {error:.0} | {avg:.1} |\n",
+                r.spec,
+                1000.0 + rating
+            );
+        }
     }
     print!("{table}");
     if readme {

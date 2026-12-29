@@ -8,6 +8,7 @@
 pub mod board;
 pub mod brain;
 pub mod conv;
+pub mod elo;
 pub mod exact;
 pub mod freeorder;
 pub mod game;
