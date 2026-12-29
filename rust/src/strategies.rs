@@ -104,6 +104,18 @@ pub enum Strategy {
     Matching {
         weight: f64,
     },
+    /// Each member votes for every move it finds best; the moves with the
+    /// most votes win. A spec gives the members' specs, with
+    /// `/` for the `:` and `,` inside them:
+    /// `committee:members=matching+keep_support/weight=0.2`.
+    Committee(Vec<Strategy>),
+    /// One strategy for the opening, then another from the tile numbered
+    /// `at` (from 0) on: `relay:first=matching,then=low_to_base,at=10`.
+    Relay {
+        first: Box<Strategy>,
+        then: Box<Strategy>,
+        at: usize,
+    },
     /// The move worth most by a mix of simple ideas (see [`crate::ideas`]).
     /// From a spec: `ideas:patience=4,edges=0.3`, a weight for each idea
     /// wanted; `vote=1` has them vote, `top=K` looks one tile ahead.
@@ -195,6 +207,12 @@ impl Strategy {
                 support: 0.0,
             },
             "ideas" => Strategy::Ideas(Ideas::default()),
+            "committee" => Strategy::Committee(Vec::new()),
+            "relay" => Strategy::Relay {
+                first: Box::new(Strategy::from_name("matching")?),
+                then: Box::new(Strategy::from_name("low_to_base")?),
+                at: 10,
+            },
             _ => return None,
         })
     }
@@ -290,6 +308,12 @@ impl Strategy {
                     | Strategy::Climb { endgame, .. },
                     "endgame",
                 ) => *endgame = int()?,
+                (Strategy::Committee(members), "members") => {
+                    *members = value.split('+').map(nested).collect::<Result<_, _>>()?;
+                }
+                (Strategy::Relay { first, .. }, "first") => **first = nested(value)?,
+                (Strategy::Relay { then, .. }, "then") => **then = nested(value)?,
+                (Strategy::Relay { at, .. }, "at") => *at = int()? as usize,
                 (Strategy::Ideas(ideas), _) => {
                     if !ideas.set(key, value.parse().map_err(|_| bad())?) {
                         let ideas = crate::ideas::NAMES.join(", ");
@@ -350,6 +374,9 @@ impl Strategy {
                 _ => return Err(format!("{name} has no setting {key:?}")),
             }
         }
+        if matches!(&s, Strategy::Committee(members) if members.is_empty()) {
+            return Err("a committee needs members=SPEC+SPEC".into());
+        }
         Ok(s)
     }
 
@@ -395,6 +422,23 @@ impl Strategy {
             }
             Strategy::MonteCarlo(mc) => rollout::monte_carlo(board, value, &moves, mc),
             Strategy::Ideas(ideas) => ideas.best(board, value, &moves),
+            Strategy::Committee(members) => {
+                let mut votes = vec![0; moves.len()];
+                for member in members {
+                    let liked = member.decide(board, value).candidates;
+                    liked.into_iter().for_each(|k| votes[k] += 1);
+                }
+                let most = votes.iter().copied().max().unwrap_or(0);
+                (0..moves.len()).filter(|&k| votes[k] == most).collect()
+            }
+            Strategy::Relay { first, then, at } => {
+                let now = if board.pieces().len() < *at {
+                    first
+                } else {
+                    then
+                };
+                now.decide(board, value).candidates
+            }
             Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
             Strategy::Ready {
                 weight,
@@ -742,6 +786,30 @@ mod tests {
                     .place(value, d.moves[*rng.choose(&d.candidates)])
                     .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn committees_vote_and_relays_hand_over() {
+        let spec = |s: &str| Strategy::from_spec(s).unwrap();
+        let (a, b) = (spec("low_to_base:max_low=3"), spec("matching"));
+        let alone = spec("committee:members=matching");
+        let two_to_one = spec("committee:members=low_to_base/max_low=3+matching+matching");
+        let relay = spec("relay:first=low_to_base/max_low=3,then=matching,at=6");
+        assert!(Strategy::from_spec("committee").is_err());
+        assert!(Strategy::from_spec("relay:first=nobody").is_err());
+        let mut rng = Rng::new(4);
+        let mut board = Board::new();
+        for (k, value) in shuffled_tiles(&mut rng).into_iter().enumerate() {
+            let theirs = b.decide(&board, value);
+            assert_eq!(alone.decide(&board, value), theirs);
+            let now = if k < 6 { &a } else { &b };
+            assert_eq!(relay.decide(&board, value), now.decide(&board, value));
+            // Two votes for one move beat one for another.
+            let d = two_to_one.decide(&board, value);
+            assert!(d.candidates.iter().all(|c| theirs.candidates.contains(c)));
+            let mv = d.moves[*rng.choose(&d.candidates)];
+            board.place(value, mv).unwrap();
         }
     }
 
