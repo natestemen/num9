@@ -207,6 +207,7 @@ impl Strategy {
                 support: 0.0,
             },
             "ideas" => Strategy::Ideas(Ideas::default()),
+            "mix" => Strategy::Ideas(Ideas::mix()),
             "committee" => Strategy::Committee(Vec::new()),
             "relay" => Strategy::Relay {
                 first: Box::new(Strategy::from_name("matching")?),

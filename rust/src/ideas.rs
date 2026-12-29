@@ -10,6 +10,9 @@
 //! Ideas about building for later fade as the tiles run out: they count in
 //! proportion to the tiles still to come.
 //!
+//! `mix` is `ideas` with the best weights found, all of which can be set as
+//! for `ideas`: `mix:top=8`.
+//!
 //! With `vote=1` the ideas don't add up numbers but vote: each ranks the
 //! moves, and its weight is how many votes it has. With `top=K` the best K
 //! moves are judged by the best replies to every tile that can come next.
@@ -381,6 +384,27 @@ pub fn notes(
 }
 
 impl Ideas {
+    /// The mix that `bin/tune` found, rounded, less the ideas that made no
+    /// difference to it. By far the most comes from `next`.
+    pub fn mix() -> Ideas {
+        let mut ideas = Ideas::default();
+        for (k, weight) in [
+            (NEXT, 1.0),
+            (EDGES, 0.7),
+            (CHOICE, 0.14),
+            (HOPES, 0.12),
+            (STRAND, 0.4),
+            (DENTS, 1.0),
+            (CENTRE, 0.2),
+            (SEAMS, 0.5),
+            (SPAN, 0.9),
+            (LAND, 0.13),
+        ] {
+            ideas.weights[k] = weight;
+        }
+        ideas
+    }
+
     /// What each of the `moves` is worth.
     pub fn worths(&self, board: &Board, value: u8, moves: &[Move]) -> Vec<f64> {
         self.rate(board, value, moves).0
