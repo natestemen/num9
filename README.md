@@ -295,10 +295,11 @@ What the simple ideas taught:
   tile to come and every level, the points it would make there times the
   logarithm of how many spots it has. Alone it scores 71, as much as
   `matching`; the next best idea alone, `next`, scores 62.5.
-- Four ideas do nearly all of the work. On 1,000 other deals `levels` scores
-  71.5, with `edges` (touch many tiles) 77.6, with `next` 79.8 and with `tidy`
-  (leave what is open of the level below in one compact piece) 81.0. The ten
-  of `mix` score 81.5.
+- Four ideas are enough. On 1,000 other deals `levels` scores 71.5, with
+  `edges` (touch many tiles) 77.6, with `next` 79.8 and with `tidy` (leave
+  what is open of the level below in one compact piece) 81.0. On 3,000 more
+  the four tie with the ten of `mix` (81.2), and with every weight set to 1,
+  `ideas:levels=1,edges=1,next=1,tidy=1`, they lose half a point.
 - When an idea counts matters more than another idea. The same ideas with
   weights of their own for the start of the game and for the ground
   (`weights/ideas.txt`) gain 3 to 4 points over `mix`; the best of the last
