@@ -16,9 +16,9 @@
 //! `early_edges=0.3` adds weight at the start of the game, falling to none
 //! at the end, and `ground_edges=0.3` for spots on the ground.
 //!
-//! `file=PATH` takes weights from a file, along with values for small shapes
-//! and for spots ([`crate::shapes`]) that count besides the ideas; other settings after it
-//! change them.
+//! `file=PATH` takes weights from a file. It may also hold values for small
+//! shapes and for the spots of the tiles to come ([`crate::shapes`]), which
+//! count besides the ideas. Settings after it change its weights.
 //!
 //! With `vote=1` the ideas don't add up numbers but vote: each ranks the
 //! moves, and its weight is how many votes it has. With `top=K` the best K

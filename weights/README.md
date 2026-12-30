@@ -16,6 +16,22 @@
 | `brain:file=weights/brain-2172k.txt,top=5,samples=0,top2=3,samples2=3,finish=4,margin=1` | 99.96 ± 0.37 | 0.7 |
 | `brain:file=weights/brain-2172k.txt,top=5,samples=0,top2=4,samples2=0,finish=4,margin=1` | 100.42 ± 0.37 | 0.3 |
 
+## Formulas
+
+Weights for `ideas`, fitted so that the moves they choose lose the least by the judgement of `brain-2172k.txt`, in positions from its games and from games of earlier fits.
+
+- `ideas.txt`: 41 weights, for the ideas in general, at the start of the game and on the ground. Use as `ideas:file=weights/ideas.txt,keep=60`.
+- `shapes.txt`: 20 weights, then a table a line with the values of small shapes (8 of outlines, 4 of seams, 3 of fits; two values a shape), and a last line for spots, all zero. Use as `ideas:file=weights/shapes.txt,top=5`.
+
+`arena --games 500 --seed 1001`:
+
+| strategy | avg | games/s (8 threads) |
+| --- | --- | --- |
+| `ideas:file=weights/ideas.txt,keep=60` | 84.20 ± 0.54 | 99.8 |
+| `ideas:file=weights/shapes.txt` | 88.30 ± 0.51 | 300.4 |
+| `ideas:file=weights/shapes.txt,top=5` | 94.22 ± 0.53 | 4.0 |
+| `ideas:file=weights/shapes.txt,top=12` | 94.43 ± 0.53 | 1.8 |
+
 ## Older
 
 `conv-239k.txt`: convolutional evaluator after 239,000 self-play games. Use as `learned:file=weights/conv-239k.txt,top=5,samples=4`.
