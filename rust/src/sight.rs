@@ -489,6 +489,11 @@ impl Scene {
         (&level.right[..SIDE], &level.down[..SIDE])
     }
 
+    /// The row and column of the window that `mv`'s corner is in.
+    pub fn window(&self, mv: Move) -> (isize, isize) {
+        (mv.i as isize - self.top, mv.j as isize - self.edge)
+    }
+
     /// The cells of level `l`, above the ground, that some tile to come
     /// could cover.
     pub fn room(&self, l: usize) -> &[u32] {

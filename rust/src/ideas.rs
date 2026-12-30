@@ -16,13 +16,20 @@
 //! `early_edges=0.3` adds weight at the start of the game, falling to none
 //! at the end, and `ground_edges=0.3` for spots on the ground.
 //!
+//! `file=PATH` takes weights from a file, along with values for small shapes
+//! ([`crate::shapes`]) that count besides the ideas; other settings after it
+//! change them.
+//!
 //! With `vote=1` the ideas don't add up numbers but vote: each ranks the
 //! moves, and its weight is how many votes it has. With `top=K` the best K
 //! moves are judged by the best replies to every tile that can come next.
 
+use std::sync::Arc;
+
 use crate::board::{Board, Move};
 use crate::learn::left_after;
 use crate::piece::shape;
+use crate::shapes::Shapes;
 use crate::sight::{Scene, LEVELS, SIDE};
 
 /// The ideas, by the names a spec uses.
@@ -125,6 +132,9 @@ pub struct Ideas {
     /// If any slow idea is wanted, only this many moves, the best without
     /// those, are judged by it (0: all).
     pub keep: usize,
+    /// Values of the shapes a move makes (see [`crate::shapes`]), and the
+    /// file they came from.
+    pub shapes: Option<(String, Arc<Shapes>)>,
 }
 
 impl Default for Ideas {
@@ -138,6 +148,7 @@ impl Default for Ideas {
             vote: false,
             top: 0,
             keep: 24,
+            shapes: None,
         }
     }
 }
@@ -596,6 +607,7 @@ impl Ideas {
         let points = |mv: Move| value as f64 * mv.layer as f64;
         let before = Before::new(board, value);
         let notes = notes_from(&before, moves, |k| self.wants(k) && these(k));
+        let shapes = self.shapes.as_ref().map(|(_, s)| s.at(before.fade));
         let fade = 1.0 - board.pieces().len() as f64 / 19.0;
         let weight = |k: usize, mv: &Move| {
             let ground = if mv.layer == 0 { self.ground[k] } else { 0.0 };
@@ -631,7 +643,11 @@ impl Ideas {
         };
         let each = || moves.iter().zip(&notes);
         let mine: Vec<f64> = each()
-            .map(|(m, x)| self.points * points(*m) + sum((m, x), false))
+            .map(|(m, x)| {
+                let shapes = shapes.as_ref().filter(|_| m.layer < LEVELS);
+                let shapes = shapes.map_or(0.0, |s| s.worth(&before.scene, value, *m));
+                self.points * points(*m) + sum((m, x), false) + shapes
+            })
             .collect();
         let all = each().zip(&mine).map(|(x, mine)| mine + sum(x, true));
         (all.collect(), mine)
@@ -664,6 +680,24 @@ impl Ideas {
         (0..moves.len()).filter(|&k| worths[k] >= enough).collect()
     }
 
+    /// Weights and shape values from a file: a spec without `ideas:` on the
+    /// first line, and the values of shapes after it.
+    pub fn from_file(path: &str) -> Result<Ideas, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let bad = || format!("{path}: not ideas");
+        let (first, rest) = text.split_once('\n').ok_or_else(bad)?;
+        let mut ideas = Ideas::default();
+        for setting in first.split(',').filter(|s| !s.is_empty()) {
+            let (key, value) = setting.split_once('=').ok_or_else(bad)?;
+            if !ideas.set(key, value.parse().map_err(|_| bad())?) {
+                return Err(bad());
+            }
+        }
+        let shapes = Shapes::from_text(rest).ok_or_else(bad)?;
+        ideas.shapes = Some((path.to_string(), Arc::new(shapes)));
+        Ok(ideas)
+    }
+
     /// Change the setting `key` of a spec; false if there is none.
     pub fn set(&mut self, key: &str, value: f64) -> bool {
         match key {
@@ -689,6 +723,9 @@ impl Ideas {
     /// The spec that makes this.
     pub fn spec(&self) -> String {
         let mut out = vec![];
+        if let Some((path, _)) = &self.shapes {
+            out.push(format!("file={path}"));
+        }
         if self.points != 1.0 {
             out.push(format!("points={}", self.points));
         }
@@ -951,5 +988,42 @@ mod tests {
             assert_eq!(board.pieces().len(), 20);
         }
         assert!(Strategy::from_spec("ideas:luck=1").is_err());
+    }
+
+    #[test]
+    fn a_file_holds_weights_and_shapes() {
+        // Tables of the right sizes: outlines, seams and fits.
+        let table = |classes: usize| vec!["0.25"; 2 * classes].join(" ") + "\n";
+        let tables = [
+            table(140).repeat(8),
+            table(70).repeat(4),
+            table(378).repeat(3),
+        ]
+        .concat();
+        let path = std::env::temp_dir().join(format!("num9-ideas-{}.txt", std::process::id()));
+        let path = path.to_str().unwrap();
+        std::fs::write(path, format!("next=1,early_dents=2\n{tables}")).unwrap();
+        let ideas = Ideas::from_file(path).unwrap();
+        std::fs::write(path, format!("next=1\n{tables}0\n")).unwrap();
+        let too_long = Ideas::from_file(path);
+        std::fs::write(path, format!("nonsense=1\n{tables}")).unwrap();
+        let unknown = Ideas::from_file(path);
+        std::fs::remove_file(path).unwrap();
+        assert!(too_long.is_err() && unknown.is_err());
+
+        let (name, shapes) = ideas.shapes.clone().unwrap();
+        assert_eq!((name.as_str(), shapes.to_text()), (path, tables));
+        let weights = |spec: &str| match Strategy::from_spec(spec) {
+            Ok(Strategy::Ideas(ideas)) => ideas,
+            other => panic!("{other:?}"),
+        };
+        let same = weights("ideas:next=1,early_dents=2");
+        assert_eq!(
+            Ideas {
+                shapes: None,
+                ..ideas
+            },
+            same
+        );
     }
 }

@@ -315,6 +315,7 @@ impl Strategy {
                 (Strategy::Relay { first, .. }, "first") => **first = nested(value)?,
                 (Strategy::Relay { then, .. }, "then") => **then = nested(value)?,
                 (Strategy::Relay { at, .. }, "at") => *at = int()? as usize,
+                (Strategy::Ideas(ideas), "file") => *ideas = Ideas::from_file(value)?,
                 (Strategy::Ideas(ideas), _) => {
                     if !ideas.set(key, value.parse().map_err(|_| bad())?) {
                         let ideas = crate::ideas::NAMES.join(", ");
