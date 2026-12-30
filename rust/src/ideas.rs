@@ -17,7 +17,7 @@
 //! at the end, and `ground_edges=0.3` for spots on the ground.
 //!
 //! `file=PATH` takes weights from a file, along with values for small shapes
-//! ([`crate::shapes`]) that count besides the ideas; other settings after it
+//! and for spots ([`crate::shapes`]) that count besides the ideas; other settings after it
 //! change them.
 //!
 //! With `vote=1` the ideas don't add up numbers but vote: each ranks the
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use crate::board::{Board, Move};
 use crate::learn::left_after;
 use crate::piece::shape;
-use crate::shapes::Shapes;
+use crate::shapes::{Shapes, Spots};
 use crate::sight::{Scene, LEVELS, SIDE};
 
 /// The ideas, by the names a spec uses.
@@ -132,9 +132,9 @@ pub struct Ideas {
     /// If any slow idea is wanted, only this many moves, the best without
     /// those, are judged by it (0: all).
     pub keep: usize,
-    /// Values of the shapes a move makes (see [`crate::shapes`]), and the
-    /// file they came from.
-    pub shapes: Option<(String, Arc<Shapes>)>,
+    /// Values of the shapes a move makes and of the spots it leaves (see
+    /// [`crate::shapes`]), and the file they came from.
+    pub shapes: Option<(String, Arc<(Shapes, Spots)>)>,
 }
 
 impl Default for Ideas {
@@ -523,27 +523,30 @@ pub fn notes(
     moves: &[Move],
     wanted: impl Fn(usize) -> bool,
 ) -> Vec<[f64; COUNT]> {
-    notes_from(&Before::new(board, value), moves, wanted)
+    notes_from(&Before::new(board, value), moves, wanted, |_| 0.0).0
 }
 
+/// The ideas' numbers for each move, and what `also` makes of the stack
+/// after it.
 fn notes_from(
     before: &Before,
     moves: &[Move],
     wanted: impl Fn(usize) -> bool,
-) -> Vec<[f64; COUNT]> {
+    also: impl Fn(&Scene) -> f64,
+) -> (Vec<[f64; COUNT]>, Vec<f64>) {
     let value = before.value;
     let mut after = before.scene.clone();
     let mut last = None;
     let notes = moves.iter().map(|&mv| {
         // A level too high for the window: only its points count.
         if mv.layer >= LEVELS {
-            return [0.0; COUNT];
+            return ([0.0; COUNT], 0.0);
         }
         after.after(&before.scene, last, value, mv);
         last = Some(mv.layer);
-        before.notes(&after, mv, &wanted)
+        (before.notes(&after, mv, &wanted), also(&after))
     });
-    notes.collect()
+    notes.unzip()
 }
 
 impl Ideas {
@@ -606,8 +609,12 @@ impl Ideas {
     ) -> (Vec<f64>, Vec<f64>) {
         let points = |mv: Move| value as f64 * mv.layer as f64;
         let before = Before::new(board, value);
-        let notes = notes_from(&before, moves, |k| self.wants(k) && these(k));
-        let shapes = self.shapes.as_ref().map(|(_, s)| s.at(before.fade));
+        let tables = self.shapes.as_ref().map(|(_, tables)| tables);
+        let spots =
+            |after: &Scene| tables.map_or(0.0, |t| t.1.worth(after, &before.left, before.fade));
+        let wanted = |k| self.wants(k) && these(k);
+        let (notes, spots) = notes_from(&before, moves, wanted, spots);
+        let shapes = tables.map(|t| t.0.at(before.fade));
         let fade = 1.0 - board.pieces().len() as f64 / 19.0;
         let weight = |k: usize, mv: &Move| {
             let ground = if mv.layer == 0 { self.ground[k] } else { 0.0 };
@@ -649,7 +656,10 @@ impl Ideas {
                 self.points * points(*m) + sum((m, x), false) + shapes
             })
             .collect();
-        let all = each().zip(&mine).map(|(x, mine)| mine + sum(x, true));
+        let rest = mine.iter().zip(&spots);
+        let all = each()
+            .zip(rest)
+            .map(|(x, (mine, spots))| mine + spots + sum(x, true));
         (all.collect(), mine)
     }
 
@@ -680,8 +690,8 @@ impl Ideas {
         (0..moves.len()).filter(|&k| worths[k] >= enough).collect()
     }
 
-    /// Weights and shape values from a file: a spec without `ideas:` on the
-    /// first line, and the values of shapes after it.
+    /// Weights and tables from a file: a spec without `ideas:` on the first
+    /// line, then the values of shapes, and those of spots on the last.
     pub fn from_file(path: &str) -> Result<Ideas, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let bad = || format!("{path}: not ideas");
@@ -693,8 +703,10 @@ impl Ideas {
                 return Err(bad());
             }
         }
-        let shapes = Shapes::from_text(rest).ok_or_else(bad)?;
-        ideas.shapes = Some((path.to_string(), Arc::new(shapes)));
+        let (shapes, spots) = rest.trim_end().rsplit_once('\n').ok_or_else(bad)?;
+        let shapes = Shapes::from_text(shapes).ok_or_else(bad)?;
+        let spots = Spots::from_text(spots).ok_or_else(bad)?;
+        ideas.shapes = Some((path.to_string(), Arc::new((shapes, spots))));
         Ok(ideas)
     }
 
@@ -1000,6 +1012,7 @@ mod tests {
             table(378).repeat(3),
         ]
         .concat();
+        let tables = tables + &table(100);
         let path = std::env::temp_dir().join(format!("num9-ideas-{}.txt", std::process::id()));
         let path = path.to_str().unwrap();
         std::fs::write(path, format!("next=1,early_dents=2\n{tables}")).unwrap();
@@ -1012,7 +1025,8 @@ mod tests {
         assert!(too_long.is_err() && unknown.is_err());
 
         let (name, shapes) = ideas.shapes.clone().unwrap();
-        assert_eq!((name.as_str(), shapes.to_text()), (path, tables));
+        let text = shapes.0.to_text() + &shapes.1.to_text();
+        assert_eq!((name.as_str(), text), (path, tables));
         let weights = |spec: &str| match Strategy::from_spec(spec) {
             Ok(Strategy::Ideas(ideas)) => ideas,
             other => panic!("{other:?}"),
@@ -1025,5 +1039,29 @@ mod tests {
             },
             same
         );
+    }
+
+    /// With the right values the table of spots is the idea `levels`.
+    #[test]
+    fn spots_can_say_what_levels_does() {
+        let mut values = vec!["0".to_string(); 200];
+        for v in 0..10 {
+            for l in 1..=5 {
+                values[v * 5 + l - 1] = (v as f64 * l as f64 / 4.0).to_string();
+            }
+        }
+        let spots = Spots::from_text(&values.join(" ")).unwrap();
+        each_position(6, |board, value, moves| {
+            // Not so high that a tile could go on a level it has no values for.
+            if board.pieces().iter().any(|p| p.mv.layer > 3) {
+                return;
+            }
+            let before = Before::new(board, value);
+            let worth = |s: &Scene| spots.worth(s, &before.left, before.fade);
+            let (notes, worths) = notes_from(&before, moves, |k| k == EVERY, worth);
+            for (x, worth) in notes.iter().zip(worths) {
+                assert!((x[EVERY] - worth).abs() < 1e-4, "{} {worth}", x[EVERY]);
+            }
+        });
     }
 }

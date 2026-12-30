@@ -17,6 +17,9 @@
 //! shape and the same shape turned are one (tiles can't be flipped, so
 //! mirrored shapes are not). Each has two values, which count in proportion
 //! to the share of the tiles still to come and to its square.
+//!
+//! [`Spots`] is one more table, not of shapes but of what they are for: what
+//! it is worth that a tile still to come has spots on a level.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -139,6 +142,59 @@ impl Shapes {
         Now {
             values: std::array::from_fn(|kind| at(&self.values[kind])),
         }
+    }
+}
+
+/// Values of having spots, for each tile on levels 1 to [`HIGH`]: for the
+/// logarithm of how many there are, and for any at all; then the same again
+/// in proportion to the share of the tiles still to come. A tile counts by
+/// how likely it is to be the next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spots {
+    /// Four tables by tile and level.
+    values: Vec<f32>,
+}
+
+/// The highest level [`Spots`] has values for.
+const HIGH: usize = 5;
+
+impl Spots {
+    /// Values as [`Spots::to_text`] writes them.
+    pub fn from_text(line: &str) -> Option<Spots> {
+        let values: Option<Vec<f32>> = line.split_whitespace().map(|x| x.parse().ok()).collect();
+        let values = values.filter(|x| x.len() == 4 * 10 * HIGH)?;
+        Some(Spots { values })
+    }
+
+    /// All values on one line.
+    pub fn to_text(&self) -> String {
+        let words: Vec<String> = self.values.iter().map(|x| x.to_string()).collect();
+        words.join(" ") + "\n"
+    }
+
+    /// What the spots of the tiles to come, `left` of each, are worth in
+    /// `scene`, with `fade` the share of the tiles still to come.
+    pub fn worth(&self, scene: &Scene, left: &[u8; 10], fade: f64) -> f64 {
+        let to_come: u8 = left.iter().sum();
+        let size = 10 * HIGH;
+        let mut sum = 0.0;
+        for v in (0..10).filter(|&v| left[v] > 0) {
+            let mut each = 0.0;
+            for l in 1..=HIGH {
+                let spots = scene.spots(l, v as u8);
+                if spots == 0 {
+                    continue;
+                }
+                let at = v * HIGH + l - 1;
+                let value = |table: usize| {
+                    self.values[table * size + at] as f64
+                        + self.values[(table + 2) * size + at] as f64 * fade
+                };
+                each += f64::from(spots).ln_1p() * value(0) + value(1);
+            }
+            sum += each * left[v] as f64 / to_come as f64;
+        }
+        sum
     }
 }
 
