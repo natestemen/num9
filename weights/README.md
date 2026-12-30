@@ -1,6 +1,6 @@
 # Trained networks
 
-`brain-2172k.txt`: the bigger evaluator (`brain`) after 2,172,000 self-play games, 12 hours of `teach` on a laptop. Use as `brain:file=weights/brain-2172k.txt,top=5,samples=0`, or at its strongest so far with `,top2=4,samples2=0,finish=4,margin=1` as well: about half a second a move on one core of a laptop, or a quarter with `,threads=8`.
+`brain-2172k.txt`: the bigger evaluator (`brain`) after 2,172,000 self-play games, 12 hours of `teach` on a laptop. Use as `brain:file=weights/brain-2172k.txt,top=5,samples=0`, or at its strongest so far with `,top2=4,samples2=0,finish=4,margin=1` as well: about half a second a move on one core of a laptop, or a quarter with `,threads=8`. Adding `,perfect=4` plays the last four tiles perfectly, which is worth 0.25 ± 0.03 points a game more (1,000 games, by the exact worth of every move).
 
 `arena --games 1000 --seed 1001`, the same deals as below; `samples=0` averages over every tile that can come next.
 

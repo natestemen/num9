@@ -193,6 +193,11 @@ still to come but not their order (`num9_core.STRATEGIES`; results under
 - `committee:members=A+B+...` plays the spot most of its members like, and
   `relay:first=A,then=B,at=10` changes strategy after ten tiles.
 
+Any strategy takes `perfect=N`: it then plays the last N tiles, the one in
+hand among them, as well as they can be played, whatever order they come in
+(`num9_core::endgame`). `mix:perfect=4` takes a quarter of a second more a
+game; five take from a second to minutes a move.
+
 Three searches look for the best play outright instead, once the order is
 known or when it is free to choose:
 
@@ -258,36 +263,39 @@ about 64% of the time. The deals are `--games 500 --seed 1001` (the weights of
 | | strategy | Elo | avg |
 | --- | --- | --- | --- |
 | 1 | `brain`, two tiles ahead | 1772 ± 15 | 100.2 |
-| 2 | `brain`, one tile ahead | 1737 ± 16 | 98.5 |
-| 3 | `brain`, not looking ahead | 1633 ± 15 | 94.3 |
-| 4 | `shapes`, `top=12` | 1629 ± 16 | 94.4 |
-| 5 | `shapes`, `top=5` | 1625 ± 15 | 94.2 |
-| 6 | `mix:top=20` | 1564 ± 14 | 91.3 |
-| 7 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7,top=12` | 1545 ± 14 | 90.4 |
-| 8 | `mix:top=8` | 1540 ± 14 | 90.3 |
-| 9 | `learned`, an older network, not looking ahead | 1517 ± 14 | 88.5 |
-| 10 | `shapes` | 1503 ± 16 | 88.3 |
-| 11 | `monte_carlo` | 1496 ± 16 | 88.2 |
-| 12 | `ideas:next=1,edges=0.7,top=8` | 1452 ± 16 | 85.9 |
-| 13 | `ideas:file=weights/ideas.txt,keep=60` | 1415 ± 16 | 84.2 |
-| 14 | `mix` | 1351 ± 15 | 81.0 |
-| 15 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7` | 1339 ± 15 | 80.5 |
-| 16 | `ideas:next=1,edges=0.7` | 1233 ± 13 | 74.5 |
-| 17 | `relay:first=low_to_base,then=matching,at=6` | 1210 ± 14 | 72.8 |
-| 18 | `matching` | 1177 ± 16 | 71.2 |
-| 19 | `ideas:levels=2.6` | 1174 ± 16 | 71.0 |
-| 20 | `keep_support` | 1059 ± 12 | 64.8 |
-| 21 | `ready` | 1040 ± 13 | 63.7 |
-| 22 | `ideas:next=1` | 1023 ± 16 | 62.5 |
-| 23 | `climb` | 1002 ± 8 | 61.6 |
-| 24 | `low_to_base` | 1000 ± 0 | 61.9 |
-| 25 | `maximize_lookahead` | 985 ± 15 | 60.1 |
-| 26 | `edges_then_up` | 925 ± 15 | 56.8 |
-| 27 | `solid_base_high_top` | 787 ± 14 | 48.9 |
-| 28 | `go_up_randomly` | 223 ± 25 | 14.6 |
-| 29 | `mix:vote=1` | 131 ± 32 | 11.7 |
-| 30 | `ideas:calm=1` | 53 ± 36 | 7.4 |
-| 31 | `place_randomly` | -267 ± 36 | 1.3 |
+| 2 | `brain`, one tile ahead, `perfect=4` | 1747 ± 16 | 98.9 |
+| 3 | `brain`, one tile ahead | 1737 ± 16 | 98.5 |
+| 4 | `shapes`, `top=5,perfect=4` | 1645 ± 16 | 94.9 |
+| 5 | `brain`, not looking ahead | 1635 ± 15 | 94.3 |
+| 6 | `shapes`, `top=12` | 1629 ± 16 | 94.4 |
+| 7 | `shapes`, `top=5` | 1625 ± 16 | 94.2 |
+| 8 | `mix:top=20` | 1566 ± 14 | 91.3 |
+| 9 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7,top=12` | 1548 ± 14 | 90.4 |
+| 10 | `mix:top=8` | 1543 ± 15 | 90.3 |
+| 11 | `shapes`, `perfect=4` | 1540 ± 16 | 89.9 |
+| 12 | `learned`, an older network, not looking ahead | 1519 ± 14 | 88.5 |
+| 13 | `shapes` | 1500 ± 16 | 88.3 |
+| 14 | `monte_carlo` | 1497 ± 16 | 88.2 |
+| 15 | `ideas:next=1,edges=0.7,top=8` | 1455 ± 16 | 85.9 |
+| 16 | `ideas:file=weights/ideas.txt,keep=60` | 1419 ± 16 | 84.2 |
+| 17 | `mix` | 1353 ± 15 | 81.0 |
+| 18 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7` | 1340 ± 16 | 80.5 |
+| 19 | `ideas:next=1,edges=0.7` | 1234 ± 13 | 74.5 |
+| 20 | `relay:first=low_to_base,then=matching,at=6` | 1213 ± 14 | 72.8 |
+| 21 | `matching` | 1180 ± 17 | 71.2 |
+| 22 | `ideas:levels=2.6` | 1177 ± 16 | 71.0 |
+| 23 | `keep_support` | 1059 ± 12 | 64.8 |
+| 24 | `ready` | 1039 ± 13 | 63.7 |
+| 25 | `ideas:next=1` | 1024 ± 16 | 62.5 |
+| 26 | `climb` | 1001 ± 8 | 61.6 |
+| 27 | `low_to_base` | 1000 ± 0 | 61.9 |
+| 28 | `maximize_lookahead` | 985 ± 15 | 60.1 |
+| 29 | `edges_then_up` | 925 ± 16 | 56.8 |
+| 30 | `solid_base_high_top` | 787 ± 14 | 48.9 |
+| 31 | `go_up_randomly` | 229 ± 24 | 14.6 |
+| 32 | `mix:vote=1` | 138 ± 31 | 11.7 |
+| 33 | `ideas:calm=1` | 60 ± 35 | 7.4 |
+| 34 | `place_randomly` | -259 ± 35 | 1.3 |
 
 What the simple ideas taught:
 
@@ -310,6 +318,12 @@ What the simple ideas taught:
   juts out over the open part, and arms one cell wide.
 - One tile of look-ahead adds 6 points to `shapes` and 10 to the four ideas:
   the simpler the judgement, the more it helps.
+- The last four tiles can be played perfectly, and few play them well.
+  `perfect=4` adds 2.2 points a game to the four ideas, 1.6 to `shapes` and
+  0.25 ± 0.03 even to `brain` at its strongest, which looks on to the end of
+  the game but not at every spot. Nearly all of it is in the fourth and third
+  tile from the end, next to nothing in the last two. A perfect fifth would
+  add `brain` 0.12 ± 0.06 more.
 - Adding up numbers stops at about 88 without looking ahead. More positions,
   a table of spots by tile and level, and averaging three fits all ended
   there. `brain`, which can weigh things together, gets 94.
