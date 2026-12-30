@@ -7,9 +7,10 @@
 
 use crate::board::{Board, Move};
 use crate::brain::{Brain, Search, Thinker};
+use crate::endgame;
 use crate::game::TILES;
 use crate::ideas::Ideas;
-use crate::learn::{self, Lookahead, Model};
+use crate::learn::{self, left_after, Lookahead, Model};
 use crate::matching;
 use crate::piece::shape;
 use crate::ready;
@@ -115,6 +116,13 @@ pub enum Strategy {
         first: Box<Strategy>,
         then: Box<Strategy>,
         at: usize,
+    },
+    /// `player`, but the `last` tiles, the one in hand among them, are played
+    /// perfectly (see [`crate::endgame`]). In a spec it is a setting of any
+    /// strategy: `mix:perfect=4`.
+    Perfect {
+        player: Box<Strategy>,
+        last: usize,
     },
     /// The move worth most by a mix of simple ideas (see [`crate::ideas`]).
     /// From a spec: `ideas:patience=4,edges=0.3`, a weight for each idea
@@ -223,9 +231,21 @@ impl Strategy {
     /// `keep_support:weight=0.2`. Settings: `max_low`, `endgame` (low_to_base,
     /// keep_support), `weight` (keep_support, matching), `rollouts`,
     /// `per_layer`, `halving` (1 or 0), `policy` (monte_carlo; the policy is
-    /// a plain strategy name).
+    /// a plain strategy name). Any strategy takes `perfect`, how many of the
+    /// last tiles to play perfectly.
     pub fn from_spec(spec: &str) -> Result<Strategy, String> {
         let (name, settings) = spec.split_once(':').unwrap_or((spec, ""));
+        let perfect = |kv: &&str| kv.starts_with("perfect=");
+        if let Some(setting) = settings.split(',').find(perfect) {
+            let last = setting["perfect=".len()..].parse();
+            let last = last.map_err(|_| format!("bad value in {setting:?}"))?;
+            let others: Vec<&str> = settings.split(',').filter(|kv| !perfect(kv)).collect();
+            let player = Strategy::from_spec(&format!("{name}:{}", others.join(",")))?;
+            return Ok(Strategy::Perfect {
+                player: Box::new(player),
+                last,
+            });
+        }
         if name == "learned" {
             let mut path = "runs/selfplay/best.txt";
             let mut look = Lookahead { top: 0, samples: 0 };
@@ -440,6 +460,16 @@ impl Strategy {
                     then
                 };
                 now.decide(board, value).candidates
+            }
+            Strategy::Perfect { player, last } => {
+                let mut best = None;
+                if TILES.saturating_sub(board.pieces().len()) <= *last {
+                    best = endgame::best(board, value, &left_after(board, value));
+                }
+                match best {
+                    Some((best, _)) => moves.iter().position(|&m| m == best).into_iter().collect(),
+                    None => player.decide(board, value).candidates,
+                }
             }
             Strategy::Matching { weight } => by_matching(board, value, &moves, *weight),
             Strategy::Ready {
@@ -885,6 +915,33 @@ mod tests {
                     .place(value, d.moves[*rng.choose(&d.candidates)])
                     .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn any_strategy_can_play_the_last_tiles_perfectly() {
+        let plain = Strategy::from_spec("matching:weight=0.3").unwrap();
+        let spec = "matching:perfect=3,weight=0.3";
+        let perfect = Strategy::from_spec(spec).unwrap();
+        let expected = Strategy::Perfect {
+            player: Box::new(plain.clone()),
+            last: 3,
+        };
+        assert_eq!(perfect, expected);
+        assert!(Strategy::from_spec("matching:perfect=x").is_err());
+        assert!(Strategy::from_spec("nope:perfect=3").is_err());
+        let mut rng = Rng::new(3);
+        let mut board = Board::new();
+        for (k, v) in shuffled_tiles(&mut rng).into_iter().enumerate() {
+            let left = left_after(&board, v);
+            let d = perfect.decide(&board, v);
+            if k < 17 {
+                assert_eq!(d, plain.decide(&board, v));
+            } else {
+                let best = endgame::best(&board, v, &left).unwrap().0;
+                assert_eq!(d.candidate_moves().collect::<Vec<_>>(), [best]);
+            }
+            board.place(v, d.moves[d.candidates[0]]).unwrap();
         }
     }
 

@@ -43,13 +43,14 @@ type Rows = [u32; ROWS];
 
 /// One distinct rotation of a tile, as lists of cells and of neighbouring
 /// pairs, for shifting whole rows at a time.
-struct Mask {
-    cells: Vec<(usize, u32)>,
-    h_pairs: Vec<(usize, u32)>,
-    v_pairs: Vec<(usize, u32)>,
+pub(crate) struct Mask {
+    pub cells: Vec<(usize, u32)>,
+    pub h_pairs: Vec<(usize, u32)>,
+    pub v_pairs: Vec<(usize, u32)>,
 }
 
-fn masks() -> &'static [Vec<Mask>; 10] {
+/// The distinct rotations of every tile.
+pub(crate) fn masks() -> &'static [Vec<Mask>; 10] {
     static MASKS: OnceLock<[Vec<Mask>; 10]> = OnceLock::new();
     MASKS.get_or_init(|| {
         std::array::from_fn(|v| {
@@ -82,18 +83,18 @@ pub fn half_turn(value: u8) -> bool {
 
 /// One level: its filled cells, and the borders between its tiles.
 #[derive(Clone, Copy)]
-struct Level {
-    filled: Rows,
-    right: Rows,
-    down: Rows,
-    tiles: u32,
+pub(crate) struct Level {
+    pub filled: Rows,
+    pub right: Rows,
+    pub down: Rows,
+    pub tiles: u32,
     cells: u32,
     /// Rows with filled cells, `lo..hi`.
-    lo: usize,
-    hi: usize,
+    pub lo: usize,
+    pub hi: usize,
 }
 
-const EMPTY: Level = Level {
+pub(crate) const EMPTY: Level = Level {
     filled: [0; ROWS],
     right: [0; ROWS],
     down: [0; ROWS],
@@ -106,7 +107,7 @@ const EMPTY: Level = Level {
 impl Level {
     /// Add a tile whose top-left corner is at (`i`, `j`) in the window.
     /// Cells outside the window are dropped.
-    fn add(&mut self, value: u8, rot: usize, i: isize, j: isize) {
+    pub(crate) fn add(&mut self, value: u8, rot: usize, i: isize, j: isize) {
         let s = shape(value, rot);
         let mut mine = [0u32; 6]; // rows i - 1 ..= i + 4
         for r in 0..s.h {
