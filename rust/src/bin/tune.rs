@@ -24,7 +24,8 @@ const TRIED: usize = 32;
 const KEPT: usize = 8;
 /// How far to vary each weight at first, about what a useful one is.
 const REACH: [f64; COUNT] = [
-    2.0, 0.4, 0.4, 0.4, 0.1, 0.5, 0.3, 0.3, 0.2, 0.3, 0.4, 0.3, 0.5, 0.5, 0.1, 0.3, 0.3, 0.5,
+    2.0, 0.4, 0.4, 0.4, 0.1, 0.5, 0.3, 0.3, 0.2, 0.3, 0.4, 0.3, 0.5, 0.5, 0.1, 0.3, 0.3, 0.5, 0.2,
+    0.2, 0.2, 0.2, 0.3, 0.3, 0.05, 0.3,
 ];
 
 fn usage() -> ! {
@@ -67,7 +68,7 @@ fn main() {
     for round in 0..rounds {
         let mut tried: Vec<(f64, Ideas)> = (0..TRIED)
             .map(|n| {
-                let mut ideas = from;
+                let mut ideas = from.clone();
                 for k in 0..COUNT {
                     // The current mix plays too.
                     let far = if n == 0 { 0.0 } else { normal(&mut rng) as f64 };
@@ -75,7 +76,7 @@ fn main() {
                 }
                 // Far from the deals of `arena` and of the other rounds.
                 let deals = (seed << 40) + (round * games) as u64;
-                let scores = play_games(&Strategy::Ideas(ideas), games, deals, threads);
+                let scores = play_games(&Strategy::Ideas(ideas.clone()), games, deals, threads);
                 (scores.iter().sum::<i64>() as f64 / games as f64, ideas)
             })
             .collect();
@@ -90,7 +91,7 @@ fn main() {
             from.weights[k] = mean;
             reach[k] = 0.5 * reach[k] + 0.5 * apart;
         }
-        let mut shown = from;
+        let mut shown = from.clone();
         shown.weights = shown.weights.map(|w| (w * 1e3).round() / 1e3);
         println!("{round:3} {average:6.2} {}", shown.spec());
     }

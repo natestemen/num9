@@ -434,9 +434,30 @@ impl Scene {
     }
 
     fn touching_spot(&self, l: usize, value: u8) -> bool {
+        self.touching_spots(l, value).any(|spots| spots != 0)
+    }
+
+    /// The spots where a tile of `value` to come could go on level `l` right
+    /// now, by the full rules; 0 for the ground.
+    pub(crate) fn spots_now(&self, l: usize, value: u8) -> u32 {
+        match l {
+            0 => 0,
+            _ if self.levels[l].tiles == 0 => {
+                self.spots(l, value) / if value == 0 || value == 8 { 2 } else { 1 }
+            }
+            _ => {
+                let spots = self.touching_spots(l, value);
+                spots.map(|spots| spots.count_ones()).sum()
+            }
+        }
+    }
+
+    /// The columns of the corners of `value`'s spots on level `l` that touch
+    /// a tile there, for each rotation and row.
+    fn touching_spots(&self, l: usize, value: u8) -> impl Iterator<Item = u32> + '_ {
         let (below, level) = (&self.levels[l - 1], &self.levels[l]);
-        masks()[value as usize].iter().any(|mask| {
-            (below.lo..below.hi).any(|i| {
+        masks()[value as usize].iter().flat_map(move |mask| {
+            (below.lo..below.hi).map(move |i| {
                 let (mut ok, mut two, mut touch) = (u32::MAX, 0u32, 0u32);
                 for &(r, c) in &mask.cells {
                     let at = i + r;
@@ -451,7 +472,7 @@ impl Scene {
                 for &(r, c) in &mask.v_pairs {
                     two |= below.down[i + r] >> c;
                 }
-                ok & two & touch != 0
+                ok & two & touch
             })
         })
     }
