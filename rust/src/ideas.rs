@@ -691,11 +691,15 @@ impl Ideas {
     }
 
     /// Weights and tables from a file: a spec without `ideas:` on the first
-    /// line, then the values of shapes, and those of spots on the last.
+    /// line, then the values of shapes, and those of spots on the last. The
+    /// tables may be left out.
     pub fn from_file(path: &str) -> Result<Ideas, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let bad = || format!("{path}: not ideas");
-        let (first, rest) = text.split_once('\n').ok_or_else(bad)?;
+        let (first, rest) = text
+            .trim_end()
+            .split_once('\n')
+            .unwrap_or((text.trim_end(), ""));
         let mut ideas = Ideas::default();
         for setting in first.split(',').filter(|s| !s.is_empty()) {
             let (key, value) = setting.split_once('=').ok_or_else(bad)?;
@@ -703,7 +707,10 @@ impl Ideas {
                 return Err(bad());
             }
         }
-        let (shapes, spots) = rest.trim_end().rsplit_once('\n').ok_or_else(bad)?;
+        if rest.is_empty() {
+            return Ok(ideas);
+        }
+        let (shapes, spots) = rest.rsplit_once('\n').ok_or_else(bad)?;
         let shapes = Shapes::from_text(shapes).ok_or_else(bad)?;
         let spots = Spots::from_text(spots).ok_or_else(bad)?;
         ideas.shapes = Some((path.to_string(), Arc::new((shapes, spots))));
@@ -1021,6 +1028,8 @@ mod tests {
         let too_long = Ideas::from_file(path);
         std::fs::write(path, format!("nonsense=1\n{tables}")).unwrap();
         let unknown = Ideas::from_file(path);
+        std::fs::write(path, "next=1,early_dents=2\n").unwrap();
+        let plain = Ideas::from_file(path);
         std::fs::remove_file(path).unwrap();
         assert!(too_long.is_err() && unknown.is_err());
 
@@ -1037,8 +1046,9 @@ mod tests {
                 shapes: None,
                 ..ideas
             },
-            same
+            same.clone()
         );
+        assert_eq!(plain, Ok(same));
     }
 
     /// With the right values the table of spots is the idea `levels`.
