@@ -179,10 +179,15 @@ still to come but not their order (`num9_core.STRATEGIES`; results under
   level that has some left.
 - `ideas`: rates each spot by its points plus a weighted mix of simple ideas,
   any of which can be tried alone or with others:
-  `ideas:next=1,edges=0.7`. The [18 ideas](rust/src/ideas.rs) range from
+  `ideas:next=1,edges=0.7`. The [26 ideas](rust/src/ideas.rs) range from
   `next` (what the next tile would score, on average, as high as it can go)
-  to `dents` (no gaps that nothing fits). `top=8` judges the best eight spots
-  by the best replies to every tile that can come next.
+  to `dents` (no gaps that nothing fits). `early_edges` and `ground_edges`
+  count more at the start of the game and on the ground. `top=8` judges the
+  best eight spots by the best replies to every tile that can come next.
+- `ideas:file=weights/shapes.txt`: ideas along with learned values for
+  [small shapes](rust/src/shapes.rs), as Othello and Go programs have: every
+  3x3 outline of a level, 2x2 seam between tiles and 2x3 piece of a level's
+  edge over the one below.
 - `mix`: `ideas` with the best weights found by trial and selection
   (`tune`). `mix:top=8` beats `monte_carlo`.
 - `committee:members=A+B+...` plays the spot most of its members like, and
@@ -246,41 +251,67 @@ What one player does changes nothing for another, so strategies that have
 played the same deals have all met, and `arena --elo` rates them by every
 pair's wins. Here `low_to_base` is 1000, and 100 points more means winning
 about 64% of the time. The deals are `--games 500 --seed 1001` (the weights of
-`mix` were tuned on others); `brain` is `brain:file=weights/brain-2172k.txt`.
+`mix` and in the files were found on others); `brain` is
+`brain:file=weights/brain-2172k.txt` and `shapes` is
+`ideas:file=weights/shapes.txt`.
 
 | | strategy | Elo | avg |
 | --- | --- | --- | --- |
-| 1 | `brain`, two tiles ahead | 1775 ± 15 | 100.2 |
+| 1 | `brain`, two tiles ahead | 1772 ± 15 | 100.2 |
 | 2 | `brain`, one tile ahead | 1737 ± 16 | 98.5 |
 | 3 | `brain`, not looking ahead | 1633 ± 15 | 94.3 |
-| 4 | `mix:top=20` | 1568 ± 14 | 91.3 |
-| 5 | `mix:top=8` | 1540 ± 14 | 90.3 |
-| 6 | `learned`, an older network, not looking ahead | 1515 ± 13 | 88.5 |
-| 7 | `monte_carlo` | 1498 ± 16 | 88.2 |
-| 8 | `ideas:next=1,edges=0.7,top=8` | 1452 ± 16 | 85.9 |
-| 9 | `mix` | 1348 ± 15 | 81.0 |
-| 10 | `ideas:next=1,edges=0.7` | 1233 ± 13 | 74.5 |
-| 11 | `relay:first=low_to_base,then=matching,at=6` | 1204 ± 14 | 72.8 |
-| 12 | `matching` | 1172 ± 16 | 71.2 |
-| 13 | `keep_support` | 1057 ± 11 | 64.8 |
-| 14 | `ready` | 1037 ± 13 | 63.7 |
-| 15 | `ideas:next=1` | 1021 ± 15 | 62.5 |
-| 16 | `climb` | 1000 ± 7 | 61.6 |
-| 17 | `low_to_base` | 1000 ± 0 | 61.9 |
-| 18 | `maximize_lookahead` | 982 ± 14 | 60.1 |
-| 19 | `edges_then_up` | 919 ± 15 | 56.8 |
-| 20 | `solid_base_high_top` | 785 ± 14 | 48.9 |
-| 21 | `go_up_randomly` | 207 ± 27 | 14.6 |
-| 22 | `mix:vote=1` | 113 ± 34 | 11.7 |
-| 23 | `ideas:calm=1` | 33 ± 37 | 7.4 |
-| 24 | `place_randomly` | -290 ± 38 | 1.3 |
+| 4 | `shapes`, `top=12` | 1629 ± 16 | 94.4 |
+| 5 | `shapes`, `top=5` | 1625 ± 15 | 94.2 |
+| 6 | `mix:top=20` | 1564 ± 14 | 91.3 |
+| 7 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7,top=12` | 1545 ± 14 | 90.4 |
+| 8 | `mix:top=8` | 1540 ± 14 | 90.3 |
+| 9 | `learned`, an older network, not looking ahead | 1517 ± 14 | 88.5 |
+| 10 | `shapes` | 1503 ± 16 | 88.3 |
+| 11 | `monte_carlo` | 1496 ± 16 | 88.2 |
+| 12 | `ideas:next=1,edges=0.7,top=8` | 1452 ± 16 | 85.9 |
+| 13 | `ideas:file=weights/ideas.txt,keep=60` | 1415 ± 16 | 84.2 |
+| 14 | `mix` | 1351 ± 15 | 81.0 |
+| 15 | `ideas:levels=0.9,edges=1.4,next=0.9,tidy=1.7` | 1339 ± 15 | 80.5 |
+| 16 | `ideas:next=1,edges=0.7` | 1233 ± 13 | 74.5 |
+| 17 | `relay:first=low_to_base,then=matching,at=6` | 1210 ± 14 | 72.8 |
+| 18 | `matching` | 1177 ± 16 | 71.2 |
+| 19 | `ideas:levels=2.6` | 1174 ± 16 | 71.0 |
+| 20 | `keep_support` | 1059 ± 12 | 64.8 |
+| 21 | `ready` | 1040 ± 13 | 63.7 |
+| 22 | `ideas:next=1` | 1023 ± 16 | 62.5 |
+| 23 | `climb` | 1002 ± 8 | 61.6 |
+| 24 | `low_to_base` | 1000 ± 0 | 61.9 |
+| 25 | `maximize_lookahead` | 985 ± 15 | 60.1 |
+| 26 | `edges_then_up` | 925 ± 15 | 56.8 |
+| 27 | `solid_base_high_top` | 787 ± 14 | 48.9 |
+| 28 | `go_up_randomly` | 223 ± 25 | 14.6 |
+| 29 | `mix:vote=1` | 131 ± 32 | 11.7 |
+| 30 | `ideas:calm=1` | 53 ± 36 | 7.4 |
+| 31 | `place_randomly` | -267 ± 36 | 1.3 |
 
 What the simple ideas taught:
 
-- How high the next tile could go is worth more than all else. By itself
-  (`ideas:next=1`) it does as well as `low_to_base`; with touching the most
-  edges, it beats every older rule. Left out of `mix`, it costs 5.5 points,
-  and no other idea more than 1.8.
+- Keep options open, high up. The best idea by itself is `levels`: for every
+  tile to come and every level, the points it would make there times the
+  logarithm of how many spots it has. Alone it scores 71, as much as
+  `matching`; the next best idea alone, `next`, scores 62.5.
+- Four ideas do nearly all of the work. On 1,000 other deals `levels` scores
+  71.5, with `edges` (touch many tiles) 77.6, with `next` 79.8 and with `tidy`
+  (leave what is open of the level below in one compact piece) 81.0. The ten
+  of `mix` score 81.5.
+- When an idea counts matters more than another idea. The same ideas with
+  weights of their own for the start of the game and for the ground
+  (`weights/ideas.txt`) gain 3 to 4 points over `mix`; the best of the last
+  eight ideas added about one.
+- Shapes hold what the ideas miss: their values add 2.3 ± 0.3 points to the
+  best formula (2,000 fresh deals). What they like is a level with a straight
+  edge along a strip of open cells two wide. What they don't is a corner that
+  juts out over the open part, and arms one cell wide.
+- One tile of look-ahead adds 6 points to `shapes` and 10 to the four ideas:
+  the simpler the judgement, the more it helps.
+- Adding up numbers stops at about 88 without looking ahead. More positions,
+  a table of spots by tile and level, and averaging three fits all ended
+  there. `brain`, which can weigh things together, gets 94.
 - Saving high spots for high tiles, the rule behind `low_to_base`, adds
   nothing once `next` is there: it follows from it.
 - How much better a spot is matters. The same ideas voting instead of adding
