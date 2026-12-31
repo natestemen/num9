@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 
 use num9_core::brain::{Brain, Search, Thinker};
+use num9_core::endgame;
 use num9_core::exact::{self, Memo};
 use num9_core::learn::left_after as left_to_come;
 use num9_core::piece::shape;
@@ -182,6 +183,33 @@ pub extern "C" fn valid_moves(value: u8) -> usize {
     output(encode(&moves)) / 4
 }
 
+/// Every different way to place `value`, highest level first (in the
+/// output): tiles that look the same turned half round are listed once.
+#[no_mangle]
+pub extern "C" fn ways(value: u8) -> usize {
+    let mut moves = BOARD.with(|b| b.borrow().find_valid_moves(value));
+    moves.retain(|m| m.rot < 2 || !half_turn(value));
+    moves.sort_by_key(|m| std::cmp::Reverse(m.layer));
+    output(encode(&moves)) / 4
+}
+
+/// The points to expect from putting `value` at each of the moves in the
+/// input to the end of the game, playing the tiles after it perfectly, as
+/// little-endian f64s. For a move worth no more than `enough`, only some
+/// number that is no more than that either, which is far quicker. Meant for
+/// the last four tiles or so. Returns how many were rated: none if the
+/// stack sprawls too far.
+#[no_mangle]
+pub extern "C" fn perfect_worths(value: u8, enough: f64) -> usize {
+    let moves = decode(&input());
+    let worths = BOARD.with(|b| {
+        let b = b.borrow();
+        endgame::rate(&b, value, &left_to_come(&b, value), &moves, enough)
+    });
+    let worths = worths.unwrap_or_default();
+    output(worths.iter().flat_map(|w| w.to_le_bytes()).collect()) / 8
+}
+
 /// The `top` moves for `value` that the network likes best, best first (in
 /// the output); returns how many different ways there are to place it.
 #[no_mangle]
@@ -192,9 +220,9 @@ pub extern "C" fn brain_moves(value: u8, top: usize) -> usize {
         let keep = Search::default().keep;
         let rated = THINKER.with(|t| t.borrow_mut().rate(&b, value, &left, keep));
         let picks: Vec<Move> = rated.iter().take(top).map(|r| r.0).collect();
+        let n = ways(value);
         output(encode(&picks));
-        let same = |m: &&Move| m.rot < 2 || !half_turn(value);
-        b.find_valid_moves(value).iter().filter(same).count()
+        n
     })
 }
 
@@ -430,6 +458,45 @@ mod tests {
             );
         }
         assert!(board_score() > 60);
+    }
+
+    #[test]
+    fn the_last_tiles_are_rated_perfectly() {
+        let tiles = num9_core::game::shuffled_tiles(&mut Rng::new(2));
+        board_reset();
+        for (k, &v) in tiles.iter().enumerate() {
+            if k > 0 {
+                brain_moves(v, 1);
+            } else {
+                center_move();
+            }
+            let pick = decode(&out())[0];
+            if k >= 17 {
+                let board = BOARD.with(|b| b.borrow().clone());
+                let (best, worth) = endgame::best(&board, v, &left_to_come(&board, v)).unwrap();
+                let rate = |moves: &[Move], enough: f64| {
+                    write(&encode(moves));
+                    assert_eq!(perfect_worths(v, enough), moves.len());
+                    let worths = out();
+                    let worths = worths.chunks_exact(8);
+                    worths
+                        .map(|w| f64::from_le_bytes(w.try_into().unwrap()))
+                        .collect::<Vec<f64>>()
+                };
+                let n = ways(v);
+                let all = decode(&out());
+                assert!(n == all.len() && all.is_sorted_by(|a, b| a.layer >= b.layer));
+                let known = rate(&[pick], f64::NEG_INFINITY)[0];
+                assert!(known <= worth + 1e-9);
+                // In parts, given the pick's worth, as the site does it.
+                let others = all.chunks(8).flat_map(|part| rate(part, known));
+                let most = others.fold(known, f64::max);
+                assert!((most - worth).abs() < 1e-9, "{most} {worth}");
+                assert!((rate(&[best], f64::NEG_INFINITY)[0] - worth).abs() < 1e-9);
+            }
+            let (l, i, j, rot) = (pick.layer, pick.i, pick.j, pick.rot);
+            assert_eq!(board_place(v, l as u8, i as u8, j as u8, rot as u8), 1);
+        }
     }
 
     #[test]
