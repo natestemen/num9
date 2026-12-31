@@ -194,43 +194,63 @@ impl Stack {
         enough: f64,
         mut found: impl FnMut(Option<(usize, (usize, usize, u32))>, f64, bool) -> f64,
     ) {
-        let to_come = left.iter().sum::<u8>() as f64;
         let mut best = found(None, f64::MIN, false);
         for l in (0..=highest).rev() {
-            // What each draw is worth at most after a spot on this level.
-            let mut most = [0.0; 10];
-            let mut all = value as f64 * l as f64;
-            for u in (0..10u8).filter(|&u| left[u as usize] > 0) {
-                let share = left[u as usize] as f64 / to_come;
-                let mut rest = *left;
-                rest[u as usize] -= 1;
-                let raised = floor.max(l + 1).min(LEVELS - 1);
-                most[u as usize] = self.most(u, &mut rest, raised, f64::MIN);
-                all += share * most[u as usize];
-            }
+            let limits = self.limits(l, value, left, floor);
+            let all = limits.0;
             if all <= best.max(enough) + TINY {
                 found(None, all, false);
                 return; // lower levels can do no better
             }
             self.each(l, value, |after, spot| {
-                let mut worth = all;
-                for u in (0..10u8).rev().filter(|&u| left[u as usize] > 0) {
-                    let share = left[u as usize] as f64 / to_come;
-                    let others = worth - share * most[u as usize];
-                    let need = (best.max(enough) - others) / share;
-                    let mut rest = *left;
-                    rest[u as usize] -= 1;
-                    let draw = after.most(u, &mut rest, floor, need);
-                    worth = others + share * draw.min(most[u as usize]);
-                    if worth <= best.max(enough) + TINY {
-                        found(Some((l, spot)), worth, false);
-                        return true;
-                    }
-                }
-                best = found(Some((l, spot)), worth, true);
+                let (worth, sure) = after.judge(left, floor, &limits, best.max(enough));
+                best = found(Some((l, spot)), worth, sure);
                 best + TINY < all // nothing on this level beats that
             });
         }
+    }
+
+    /// The most `value` can be worth on level `l`, whatever the spot, and
+    /// what each tile that can be next is worth after it at most.
+    fn limits(&mut self, l: usize, value: u8, left: &[u8; 10], floor: usize) -> (f64, [f64; 10]) {
+        let to_come = left.iter().sum::<u8>() as f64;
+        let mut most = [0.0; 10];
+        let mut all = value as f64 * l as f64;
+        for u in (0..10u8).filter(|&u| left[u as usize] > 0) {
+            let share = left[u as usize] as f64 / to_come;
+            let mut rest = *left;
+            rest[u as usize] -= 1;
+            let raised = floor.max(l + 1).min(LEVELS - 1);
+            most[u as usize] = self.most(u, &mut rest, raised, f64::MIN);
+            all += share * most[u as usize];
+        }
+        (all, most)
+    }
+
+    /// What the tile just placed is worth, with `limits` for its level, and
+    /// true; or, if that is no more than `enough`, a limit on it and false.
+    fn judge(
+        &mut self,
+        left: &[u8; 10],
+        floor: usize,
+        (all, most): &(f64, [f64; 10]),
+        enough: f64,
+    ) -> (f64, bool) {
+        let to_come = left.iter().sum::<u8>() as f64;
+        let mut worth = *all;
+        for u in (0..10u8).rev().filter(|&u| left[u as usize] > 0) {
+            let share = left[u as usize] as f64 / to_come;
+            let others = worth - share * most[u as usize];
+            let need = (enough - others) / share;
+            let mut rest = *left;
+            rest[u as usize] -= 1;
+            let draw = self.most(u, &mut rest, floor, need);
+            worth = others + share * draw.min(most[u as usize]);
+            if worth <= enough + TINY {
+                return (worth, false);
+            }
+        }
+        (worth, true)
     }
 
     /// [`Stack::most`] with one tile to come after `value`.
@@ -307,6 +327,43 @@ pub fn best(board: &Board, value: u8, left: &[u8; 10]) -> Option<(Move, f64)> {
     best
 }
 
+/// What `value` is worth at each of `moves` (legal ones): the points to
+/// expect from there to the end of the game, playing perfectly, with the
+/// tiles `left` to come after it. For a move worth no more than `enough`,
+/// only some number that is no more than that either, which takes far less
+/// time. None if the stack sprawls too far.
+///
+/// So the work of [`best`] can be shared out: rate a few likely moves first,
+/// and then all others, in parts, with the best of those as `enough`.
+pub fn rate(
+    board: &Board,
+    value: u8,
+    left: &[u8; 10],
+    moves: &[Move],
+    enough: f64,
+) -> Option<Vec<f64>> {
+    let mut stack = Stack::new(board)?;
+    let mut limits = [None; LEVELS];
+    let rated = moves.iter().map(|m| {
+        let l = m.layer;
+        let limits = limits[l].get_or_insert_with(|| stack.limits(l, value, left, 0));
+        if limits.0 <= enough + TINY {
+            return limits.0.min(enough);
+        }
+        let was = stack.levels[l];
+        let (i, j) = (m.i as isize - stack.top, m.j as isize - stack.edge);
+        stack.levels[l].add(value, m.rot, i, j);
+        let (worth, sure) = stack.judge(left, 0, limits, enough);
+        stack.levels[l] = was;
+        if sure {
+            worth
+        } else {
+            worth.min(enough)
+        }
+    });
+    Some(rated.collect())
+}
+
 /// The points to expect from the tiles `left` on `board`, drawn at random
 /// and played perfectly. None if the stack sprawls too far.
 pub fn expected(board: &Board, left: &[u8; 10]) -> Option<f64> {
@@ -328,10 +385,20 @@ mod tests {
         let (mv, worth) = best(board, value, left).unwrap();
         assert!(board.is_valid_move(value, mv));
         let mut most = f64::MIN;
-        for m in board.find_valid_moves(value) {
+        let moves = board.find_valid_moves(value);
+        let rated = rate(board, value, left, &moves, f64::MIN).unwrap();
+        let enough = worth - 1.5;
+        let limited = rate(board, value, left, &moves, enough).unwrap();
+        for (k, m) in moves.into_iter().enumerate() {
             board.place(value, m).unwrap();
             let then = solve(&memo, board, &mut left.clone()).expected - score;
             most = most.max(then);
+            assert!((then - rated[k]).abs() < 1e-6, "{then} {}", rated[k]);
+            if then > enough + 1e-6 {
+                assert!((then - limited[k]).abs() < 1e-6, "{then} {}", limited[k]);
+            } else {
+                assert!(limited[k] <= enough + 1e-6, "{then} {}", limited[k]);
+            }
             if m == mv {
                 assert!((then - worth).abs() < 1e-6, "{then} {worth}");
                 let points = value as f64 * mv.layer as f64;
