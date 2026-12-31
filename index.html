@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NMBR 9 Engine</title>
+    <meta name="description" content="Play NMBR 9 in the browser, get move suggestions, solve small decks and replay the proven free-order maximum of 262 points." />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23e53935'/><text x='8' y='12.5' font-size='12' font-family='monospace' font-weight='bold' text-anchor='middle' fill='white'>9</text></svg>" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="js/main.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="#play"><b>NMBR 9</b> <span>engine</span></a>
+      <nav>
+        <a href="#play">Play</a>
+        <a href="#companion">Companion</a>
+        <a href="#challenges">Challenges</a>
+        <a href="#records">Records</a>
+        <a href="#about">About</a>
+      </nav>
+      <a class="source" href="https://github.com/natestemen/num9">source</a>
+    </header>
+    <main>
+      <p id="loading">Loading the engine…</p>
+      <section id="play" hidden></section>
+      <section id="companion" hidden>
+        <p class="intro">
+          Playing with the real cards? Play against the engine: each time a card is turned over, enter its number, and the
+          engine places that tile on its own board while you place yours on the table. It only ever knows the cards turned over
+          so far. Hide its board with <kbd>h</kbd> if you'd rather not peek, and enter your score at the end to see who won.
+        </p>
+      </section>
+      <section id="challenges" hidden>
+        <p class="intro">
+          All the tiles are yours from the start: place them in any order and get as close as you can to the most the deck
+          allows. Every maximum is <em>proven</em>: an exhaustive search tried every possible stack. On a computer every tile
+          starts on the board: move
+          them into a stack and submit it. On a phone, pick tiles from the tray one at a time. <kbd>s</kbd> shows a best play.
+        </p>
+        <div class="decks"></div>
+      </section>
+      <section id="records" hidden>
+        <p class="intro">
+          With the tiles in any order, the maximum is <b>262 points</b>. The two 7s on level 5 and the 8 on level 6
+          score 118 points between them. Step through the replay with <kbd>←</kbd> <kbd>→</kbd>, or
+          <a href="data/NMBR9-262.pdf">see all seven levels together</a>.
+        </p>
+        <details>
+          <summary>Why is 262 the maximum?</summary>
+          <p>
+            The replay shows one way to score 262 with all 20 tiles. To see whether any tower could beat it,
+            the proof first narrows the possibilities to 110,603 ways of assigning tiles to levels that could
+            score at least 263. It then tries to build each one from the top down. Every candidate fails
+            the placement rules, so 262 is the most any draw order can score.
+          </p>
+        </details>
+      </section>
+      <section id="about" hidden>
+        <article>
+          <h1>About</h1>
+          <p>
+            <a href="https://boardgamegeek.com/boardgame/217449/nmbr-9">NMBR 9</a> is a tile-laying game: twenty tiles, two of
+            each number from 0 to 9, are drawn one at a time and each must be placed before the next is seen. A tile scores its
+            number times the level it sits on (the ground is level 0), and to go up a level it must lie entirely on tiles below,
+            on at least two of them. This site runs the <a href="https://github.com/natestemen/num9">num9</a> engine, written in
+            Rust and compiled to WebAssembly, entirely in your browser.
+          </p>
+
+          <h2>Hints</h2>
+          <p>
+            Ask for a hint and the engine picks out the likely placements, then looks ahead from each: at every tile that could
+            come next, and the best reply to it. What a position is worth is judged by a small neural network that learned from
+            about two million games the engine played by itself. The last four tiles need no judging: the engine plays them
+            perfectly, having checked every spot for each of them in every order they could come.
+          </p>
+          <p>
+            After a game it plays the same tiles itself, in the same order and knowing no more than you did, and you can step
+            through its game next to your own. There, and at the table in the <a href="#companion">Companion</a>, it thinks harder,
+            looking two tiles ahead when moves are close, and averages about 100 points a game (less on a slow device, where it
+            skips the longest looks). It isn't perfect play: it can be beaten.
+          </p>
+
+          <h2>Game analysis</h2>
+          <p>
+            After a game the engine goes back over every move, the way a chess engine reviews a game. It looks ahead from your
+            move and from the alternatives, as it does for a hint, and grades yours by the expected
+            final points it gave away next to the engine's own pick: engine's pick, excellent, good, inaccuracy (?!), mistake (?) or blunder (??). That gives an accuracy
+            for the game and for its opening, middle and end; a graph of the expected final score; a reason for each slip in words;
+            the lessons that cost the most; and a way to retry any move to find a better one.
+          </p>
+
+          <h2>Your games</h2>
+          <p>
+            Every game you finish is recorded in this browser, and nowhere else. Press <kbd>k</kbd> after a game (or tap "copy all my
+            games") to copy them all as text.
+          </p>
+
+          <h2>The highest possible score</h2>
+          <p>
+            With two copies of each digit and the freedom to choose their order, the maximum is <b>262 points</b>.
+            The highest possible level is <b>6</b>, counting the table as level 0. The
+            <a href="#records">262-point replay</a> reaches both. Earlier searches found 236 and 241 points and
+            <a href="https://github.com/natestemen/num9/blob/main/records/above-200/INDEX.md">over a thousand distinct plays above 200</a>.
+          </p>
+          <p>
+            Why can't you score 263? The search tries every arrangement from the first level with three or fewer tiles
+            upward. For the lower levels it initially checks only tile counts and area. That leaves 110,603 ways to
+            assign tiles to levels for a score of 263 or more. An exhaustive search from the top down rules out every
+            one. See the <a href="https://github.com/natestemen/num9/blob/main/records/proof/README.md">proof and code</a>.
+          </p>
+
+          <h2>Small decks, solved</h2>
+          <p>
+            With only a few tiles the whole game can be searched: every reachable position, counting stacks that differ by sliding
+            or turning as the same. That gives the exact value of perfect play, and the most each deck can score with the order
+            chosen freely. A faster search answers just that last question (any finished stack can be built level by level, and
+            stacks that can't beat the best found are cut short), proving the maximum of decks up to seven tiles in seconds: the
+            <a href="#challenges">Challenges</a> ask you to reach those.
+          </p>
+          <table>
+            <thead>
+              <tr><th>Deck</th><th>Tiles</th><th>Positions</th><th>Perfect play averages</th><th>Best with the order free</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>two 0s and two 1s</td><td>4</td><td>108</td><td>1.00</td><td>2</td></tr>
+              <tr><td>one each of 0 to 3</td><td>4</td><td>398</td><td>2.33</td><td>3</td></tr>
+              <tr><td>one each of 0 to 4</td><td>5</td><td>102,763</td><td>4.22</td><td>7</td></tr>
+              <tr><td>two each of 0, 1 and 2</td><td>6</td><td>3.5 million</td><td>3.44</td><td>7</td></tr>
+              <tr><td>one each of 0 to 5</td><td>6</td><td>39.7 million</td><td>8.11</td><td>16</td></tr>
+            </tbody>
+          </table>
+          <p>
+            Even on these, not knowing the order costs a lot: perfect play averages between half and three quarters of what the
+            best order would score. Each extra tile multiplies the positions by a hundred or more, so computing the average
+            score of perfect play with all twenty tiles drawn at random remains out of reach for this search.
+          </p>
+        </article>
+      </section>
+    </main>
+
+    <div id="help" class="modal" hidden>
+      <div class="box">
+        <div class="box-title">Help</div>
+        <div class="box-body">
+          <p><b>How to play</b></p>
+          <p>
+            Place the tiles one at a time, in the order they're drawn. Each tile scores its value × its level (the ground is level
+            0). A tile must touch another tile on its own level. To go up a level it must sit entirely on tiles below, on at least
+            two. Tiles land on whatever is underneath, so just slide them around.
+          </p>
+          <p><b>Keys</b></p>
+          <dl>
+            <dt>←↑↓→ / wasd</dt><dd>move (with shift: 4 cells)</dd>
+            <dt>space / r</dt><dd>rotate clockwise (R: anticlockwise)</dd>
+            <dt>enter</dt><dd>place the tile</dd>
+            <dt>u</dt><dd>undo</dd>
+            <dt>h</dt><dd>ask the engine for its move</dd>
+            <dt>g / 1-3</dt><dd>move the tile to the engine's picks</dd>
+            <dt>tab</dt><dd>switch between tiles and height map</dd>
+            <dt>mouse</dt><dd>hover to aim, click to place, drag to move the board, scroll or right-click to rotate</dd>
+            <dt>c / ⌖</dt><dd>bring the stack back to the middle</dd>
+            <dt>touch</dt><dd>tap to move the tile there, drag to slide it, tap the tile (or Place) to place it, pinch to zoom</dd>
+            <dt>a</dt><dd>after a game: go through it move by move with the engine's verdict on each (m jumps to the next mistake, r retries a move)</dd>
+            <dt>b</dt><dd>after a game: step through your game next to the engine's (tab switches)</dd>
+            <dt>k</dt><dd>after a game: copy every game you've finished in this browser, as text</dd>
+            <dt>n</dt><dd>new game</dd>
+            <dt>l</dt><dd>share: a link to this deal, or after a game your score with a link to the same deal (the address bar holds the deal too)</dd>
+            <dt>Challenges</dt><dd>on a computer, drag the tiles into a stack (scroll or space turns the one you hold) and press enter to submit it; on a phone, pick a tile with its number or by tapping it. s shows a best play, d goes to the next</dd>
+          </dl>
+          <p><b>Reading the board</b></p>
+          <p>
+            Tiles show their value and level (7² = a 7 on level 2) and get brighter the higher they sit. Tiles above the ground
+            have a rim in their level's colour (the same colours as the Levels box), and higher tiles cast shadows on lower ones.
+            Hover over or tap a level in the Levels box to see only its tiles; ▦ (or tab) colours the board by level. The last
+            tile placed is underlined.
+          </p>
+          <p class="dim">Press any key or click to close</p>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
