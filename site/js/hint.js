@@ -1,9 +1,10 @@
 // The engine's thinking about one tile: where it's best put, and what the
 // moves are worth. A trained network (rust/src/brain.rs) picks out the likely
 // moves, and each is judged by looking ahead: at every tile that may come
-// next, and the best reply to it. The last tiles are looked at right to the
-// end of the game, and the engine's own games also look a second tile ahead
-// when moves are close. The looking is shared out among the worker pool.
+// next, and the best reply to it. The engine's own games also look a second
+// tile ahead when moves are close. The last four tiles are played perfectly:
+// every spot for every one of them, in every order they can come, needs no
+// network (rust/src/endgame.rs). The work is shared out among the worker pool.
 
 import { samePlacement, score } from "./game.js";
 
@@ -12,10 +13,15 @@ const TOP = 5;
 const REPLIES = 4;
 /// With this many tiles to come or fewer, look on to the end of the game.
 const FINISH = 4;
+/// With this many or fewer, do so for every spot and every reply. A tile more
+/// takes about a hundred times as long.
+const PERFECT = 3;
+/// How many spots to rate perfectly in one job.
+const PART = 8;
 /// Look a second tile ahead after moves within this many points of the best.
 const MARGIN = 1;
 /// Skip looking further when that would take longer than this (ms), as it
-/// may on a phone.
+/// may on a phone (shared out among the workers).
 const PATIENCE = 5000;
 /// Differences in worth smaller than this are only rounding.
 const ROUNDING = 1e-4;
@@ -67,8 +73,10 @@ export class Hint {
       this.yours = this.candidates.findIndex((m) => samePlacement(this.value, m, yours));
       if (this.yours < 0) this.yours = this.candidates.push({ layer, i, j, rot }) - 1;
     }
-    if (!this.forced()) {
+    const perfectly = this.toCome >= 2 && this.toCome <= PERFECT;
+    if (!this.forced() && !(perfectly && (await this.perfect()))) {
       // Every move, one tile ahead.
+      this.stage = { ...this.stage, at: 0, done: 0 };
       const all = this.candidates.map((_, k) => k);
       const { worths, ms } = await this.look(all, 10, 0, 0);
       this.worths = worths;
@@ -89,6 +97,32 @@ export class Hint {
     }
     this.over = true;
     this.onUpdate();
+  }
+
+  /// Work out what the candidates are worth if the rest of the game is played
+  /// perfectly, and whether any other spot is better: then it becomes a
+  /// candidate too. False if the engine can't (the stack sprawls too far).
+  async perfect() {
+    const exactly = this.candidates.map((m) => ({ type: "perfect", moves: [m], enough: -Infinity }));
+    const [ways, ...rated] = await this.ask([{ type: "ways" }, ...exactly]);
+    if (rated.some((r) => !r.worths.length)) return false;
+    this.worths = rated.map((r) => r.worths[0]);
+    this.stage = { ...this.stage, at: 1, done: 0 };
+    this.onUpdate();
+    // The others only need to be shown to be no better, which is quicker.
+    const enough = Math.max(...this.worths);
+    const others = ways.moves.filter((m) => !this.candidates.some((c) => samePlacement(this.value, c, m)));
+    const jobs = [];
+    for (let i = 0; i < others.length; i += PART) jobs.push({ type: "perfect", moves: others.slice(i, i + PART), enough });
+    const better = (await this.ask(jobs, PATIENCE))
+      .flatMap((r, n) => r.worths.map((worth, i) => ({ move: jobs[n].moves[i], worth })))
+      .filter((r) => r.worth > enough + ROUNDING)
+      .sort((a, b) => b.worth - a.worth);
+    for (const { move, worth } of better.slice(0, TOP)) {
+      this.candidates.push(move);
+      this.worths.push(worth);
+    }
+    return true;
   }
 
   /// What the candidates `picks` are worth (points now and later), looking at
@@ -112,19 +146,26 @@ export class Hint {
   }
 
   /// Send jobs about this position to the pool; resolves to their replies.
-  async ask(jobs) {
+  /// Once those have taken longer than `patience` (ms, if shared out evenly),
+  /// the rest are dropped, leaving gaps.
+  async ask(jobs, patience = Infinity) {
     if (!jobs.length) return [];
     this.stage.done = 0;
     this.stage.jobs = jobs.length;
     const replies = Array(jobs.length);
+    let ms = 0;
     return new Promise((resolve, reject) => {
       const msgs = jobs.map((job, k) => ({ pieces: this.pieces, value: this.value, ...job, k }));
       this.cancel = this.pool.submit(msgs, (reply, { k }) => {
         if (reply.type !== "done") return reject(new Error(reply.message));
         replies[k] = reply;
         this.stage.done++;
+        ms += reply.ms ?? 0;
         if (this.stage.done === jobs.length) resolve(replies);
-        else this.onUpdate();
+        else if (ms / this.pool.size > patience) {
+          this.cancel();
+          resolve(replies);
+        } else this.onUpdate();
       });
     });
   }

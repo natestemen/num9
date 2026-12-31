@@ -23,6 +23,16 @@ const handlers = {
     const worths = e.brainReplies(m.value, m.move, m.next, m.replies, m.finish);
     return { worths, ms: performance.now() - start };
   },
+  ways(e, m) {
+    e.load(m.pieces);
+    return { moves: e.ways(m.value) };
+  },
+  perfect(e, m) {
+    e.load(m.pieces);
+    const start = performance.now();
+    const worths = e.perfectWorths(m.value, m.moves, m.enough);
+    return { worths, ms: performance.now() - start };
+  },
   analyze(e, m) {
     // Stages of increasing depth, each reported as it ends.
     let best = null;

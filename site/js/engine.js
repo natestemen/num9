@@ -108,6 +108,22 @@ export class Engine {
     return decodeMoves(this.output());
   }
 
+  /// Every different way to place `value`, highest level first.
+  ways(value) {
+    this.x.ways(value);
+    return decodeMoves(this.output());
+  }
+
+  /// The points expected from putting `value` at each of `moves` to the end,
+  /// if the tiles after it are played perfectly; for those worth no more than
+  /// `enough`, just something no more than that. Empty if that can't be
+  /// worked out (see rust/web).
+  perfectWorths(value, moves, enough) {
+    this.write(encodeMoves(moves));
+    this.x.perfect_worths(value, enough);
+    return Array.from(new Float64Array(this.output().buffer));
+  }
+
   /// The `top` likeliest moves for `value`, best first, and how many
   /// different `ways` there are to place it.
   brainMoves(value, top) {
